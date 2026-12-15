@@ -239,6 +239,9 @@ _ATTACH = {
 def skeleton_tree(header: PoseHeader) -> tuple[npt.NDArray[np.int64], list[npt.NDArray[np.int64]]]:
     """A spanning tree over all points, from a breadth-first walk of each component's limbs.
 
+    Limb subgraphs that point 0 does not reach are attached to point 0; points with no
+    limbs at all stay roots.
+
     Returns each point's parent (-1 for roots) and the points grouped by depth, so that
     every parent sits in an earlier group than its children.
     """
@@ -256,14 +259,23 @@ def skeleton_tree(header: PoseHeader) -> tuple[npt.NDArray[np.int64], list[npt.N
         if component.name in _ATTACH and _ATTACH[component.name][0] in offsets:
             target, point = _ATTACH[component.name]
             parent[base] = offsets[target] + point
-        seen, queue = {0}, deque([0])
-        while queue:
-            u = queue.popleft()
-            for v in sorted(neighbours[u]):
-                if v not in seen:
-                    seen.add(v)
-                    parent[base + v] = base + u
-                    queue.append(v)
+        # Walk from point 0; a limb subgraph the walk cannot reach (MediaPipe's body pose
+        # is three: head, mouth, torso with limbs) hangs off point 0 by its lowest point.
+        seen: set[int] = set()
+        for root in range(n):
+            if root in seen:
+                continue
+            if root > 0 and neighbours[root]:
+                parent[base + root] = base
+            seen.add(root)
+            queue = deque([root])
+            while queue:
+                u = queue.popleft()
+                for v in sorted(neighbours[u]):
+                    if v not in seen:
+                        seen.add(v)
+                        parent[base + v] = base + u
+                        queue.append(v)
     depth = np.zeros(offset, dtype=np.int64)
     for i in range(offset):  # follow parents to the root; trees are shallow
         j, d = i, 0

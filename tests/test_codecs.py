@@ -134,6 +134,22 @@ def test_skeleton_tree_orders_parents_before_children(pose_bytes: bytes) -> None
     assert done == set(range(len(parent)))
 
 
+def test_skeleton_tree_attaches_disconnected_limb_groups_to_point_0() -> None:
+    from pose_compression.codecs import skeleton_tree
+
+    # Like MediaPipe's body pose: head (0-2) and torso (3-5) share no limb; 6 has none.
+    component = PoseHeaderComponent(
+        name="POSE_LANDMARKS",
+        points=[f"p{i}" for i in range(7)],
+        limbs=[(0, 1), (1, 2), (3, 4), (4, 5)],
+        colors=[(255, 0, 0)],
+        point_format="XYZC",
+    )
+    header = PoseHeader(version=0.2, dimensions=PoseHeaderDimensions(1, 1, 1), components=[component])
+    parent, _ = skeleton_tree(header)
+    assert list(parent) == [-1, 0, 1, 0, 3, 4, -1]
+
+
 @pytest.mark.parametrize("z_step", [None, 1.0, 4.0])
 def test_image_z_step_bounds_z_error_only(pose_bytes: bytes, z_step: float | None) -> None:
     codec = QuantizedPoseCodec(image_step=1 / 16, image_z_step=z_step)
