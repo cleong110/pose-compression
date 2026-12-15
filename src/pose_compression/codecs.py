@@ -1,0 +1,289 @@
+"""Codecs for .pose files.
+
+Every codec turns the bytes of a ``.pose`` file into a compressed blob and loads
+that blob back as a :class:`pose_format.Pose`. Measuring "blob to Pose" keeps the
+comparison fair between general-purpose compressors (decompress, then
+``Pose.read``) and pose-aware codecs (decode straight to arrays).
+"""
+
+from __future__ import annotations
+
+import bz2
+import gzip
+import io
+import lzma
+import struct
+from dataclasses import dataclass, field
+from typing import ClassVar, Protocol, runtime_checkable
+
+import numpy as np
+import numpy.typing as npt
+import pyzstd
+from pose_format import Pose
+from pose_format.numpy import NumPyPoseBody
+from pose_format.pose_header import PoseHeader
+from pose_format.utils.reader import BufferReader
+
+__all__ = [
+    "Codec",
+    "RawCodec",
+    "GzipCodec",
+    "Bz2Codec",
+    "XzCodec",
+    "ZstdCodec",
+    "QuantizedPoseCodec",
+    "header_bytes",
+]
+
+
+@runtime_checkable
+class Codec(Protocol):
+    """A way of storing a .pose file."""
+
+    name: str
+    lossless: bool
+
+    def encode(self, pose_bytes: bytes) -> bytes:
+        """Compress the bytes of a .pose file."""
+        ...
+
+    def load(self, blob: bytes) -> Pose:
+        """Load a Pose from a compressed blob."""
+        ...
+
+
+class _ByteCodec:
+    """Base for lossless general-purpose compressors over the whole file."""
+
+    name: str
+    lossless: ClassVar[bool] = True
+
+    def compress(self, data: bytes) -> bytes:
+        raise NotImplementedError
+
+    def decompress(self, blob: bytes) -> bytes:
+        raise NotImplementedError
+
+    def encode(self, pose_bytes: bytes) -> bytes:
+        return self.compress(pose_bytes)
+
+    def load(self, blob: bytes) -> Pose:
+        return Pose.read(self.decompress(blob))
+
+
+@dataclass(frozen=True)
+class RawCodec(_ByteCodec):
+    """No compression: the .pose file as it is. The baseline."""
+
+    name: str = "raw"
+
+    def compress(self, data: bytes) -> bytes:
+        return data
+
+    def decompress(self, blob: bytes) -> bytes:
+        return blob
+
+
+@dataclass(frozen=True)
+class GzipCodec(_ByteCodec):
+    level: int = 6
+    name: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", f"gzip-{self.level}")
+
+    def compress(self, data: bytes) -> bytes:
+        return gzip.compress(data, compresslevel=self.level, mtime=0)
+
+    def decompress(self, blob: bytes) -> bytes:
+        return gzip.decompress(blob)
+
+
+@dataclass(frozen=True)
+class Bz2Codec(_ByteCodec):
+    level: int = 9
+    name: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", f"bz2-{self.level}")
+
+    def compress(self, data: bytes) -> bytes:
+        return bz2.compress(data, compresslevel=self.level)
+
+    def decompress(self, blob: bytes) -> bytes:
+        return bz2.decompress(blob)
+
+
+@dataclass(frozen=True)
+class XzCodec(_ByteCodec):
+    preset: int = 6
+    name: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", f"xz-{self.preset}")
+
+    def compress(self, data: bytes) -> bytes:
+        return lzma.compress(data, preset=self.preset)
+
+    def decompress(self, blob: bytes) -> bytes:
+        return lzma.decompress(blob)
+
+
+@dataclass(frozen=True)
+class ZstdCodec(_ByteCodec):
+    level: int = 3
+    name: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        object.__setattr__(self, "name", f"zstd-{self.level}")
+
+    def compress(self, data: bytes) -> bytes:
+        return pyzstd.compress(data, self.level)
+
+    def decompress(self, blob: bytes) -> bytes:
+        return pyzstd.decompress(blob)
+
+
+def header_bytes(pose: Pose) -> bytes:
+    """Serialize a pose header exactly as pose-format writes it."""
+    buffer = io.BytesIO()
+    pose.header.write(buffer)
+    return buffer.getvalue()
+
+
+def _point_steps(header: PoseHeader, image_step: float, world_step: float) -> npt.NDArray[np.float64]:
+    """Quantization step per point: world-coordinate components are in metres."""
+    steps = []
+    for component in header.components:
+        step = world_step if "WORLD" in component.name.upper() else image_step
+        steps.extend([step] * len(component.points))
+    return np.asarray(steps, dtype=np.float64)
+
+
+def _byte_shuffle(a: npt.NDArray[np.int32]) -> bytes:
+    """Group byte k of every value together, so the high (mostly zero) bytes form long runs."""
+    return np.ascontiguousarray(a.view(np.uint8).reshape(-1, a.itemsize).T).tobytes()
+
+
+def _byte_unshuffle(b: bytes, dtype: npt.DTypeLike, count: int) -> npt.NDArray:
+    itemsize = np.dtype(dtype).itemsize
+    planes = np.frombuffer(b, dtype=np.uint8).reshape(itemsize, count)
+    return np.ascontiguousarray(planes.T).view(dtype).reshape(count)
+
+
+# Blob layout (all little-endian):
+#   magic b"PQZ1", float fps, uint32 frames, uint16 people, uint32 header_len,
+#   float64 image_step, float64 world_step, uint8 predictor, uint8 shuffle,
+#   header bytes, then one zstd frame holding:
+#   confidence as uint8 (frames, people, points), then the coordinate stream.
+_MAGIC = b"PQZ1"
+_PREAMBLE = struct.Struct("<4sfIHIddBB")
+_PREDICTORS = ("none", "delta")
+
+
+@dataclass(frozen=True)
+class QuantizedPoseCodec:
+    """Fixed-point quantization, optional temporal prediction, then zstd.
+
+    * Coordinates are rounded to ``image_step`` (pixels) or ``world_step`` (metres,
+      for ``*WORLD*`` components). Max error is half a step.
+    * Masked points are encoded as a hold of the previous frame's value, so they
+      cost almost nothing; the mask is restored from confidence (pose-format masks
+      exactly the points whose confidence is 0).
+    * Confidence is stored in 8 bits; any positive value maps to at least 1, so the
+      mask round-trips exactly.
+    * ``predictor="delta"`` stores frame-to-frame differences per trajectory.
+    """
+
+    image_step: float = 1 / 16
+    world_step: float = 1e-4
+    predictor: str = "delta"
+    shuffle: bool = True
+    zstd_level: int = 19
+    lossless: ClassVar[bool] = False
+    name: str = field(init=False)
+
+    def __post_init__(self) -> None:
+        if self.predictor not in _PREDICTORS:
+            raise ValueError(f"predictor must be one of {_PREDICTORS}, got {self.predictor!r}")
+        if self.image_step <= 0 or self.world_step <= 0:
+            raise ValueError("quantization steps must be positive")
+        step = f"{self.image_step:g}px"
+        object.__setattr__(
+            self,
+            "name",
+            f"quant-{step}-{self.predictor}{'-shuf' if self.shuffle else ''}-zstd{self.zstd_level}",
+        )
+
+    def encode(self, pose_bytes: bytes) -> bytes:
+        return self.encode_pose(Pose.read(pose_bytes))
+
+    def encode_pose(self, pose: Pose) -> bytes:
+        body = pose.body
+        # float32 keeps memory down on long videos; coordinates / step stay well inside
+        # float32's exact-integer range for any sensible step.
+        held = np.array(np.ma.getdata(body.data), dtype=np.float32)
+        mask = np.ma.getmaskarray(body.data)[..., 0]
+        frames, people, points, _ = held.shape
+
+        # Hold masked points at their last valid value (0 before the first one).
+        held[0][mask[0]] = 0
+        for t in range(1, frames):
+            held[t][mask[t]] = held[t - 1][mask[t]]
+
+        steps = _point_steps(pose.header, self.image_step, self.world_step).astype(np.float32)
+        held /= steps[None, None, :, None]
+        np.round(held, out=held)
+        if np.abs(held).max(initial=0) >= 2**31:
+            raise OverflowError("quantized coordinates do not fit in int32; use a larger step")
+        q = held.astype(np.int32)
+        del held
+        if self.predictor == "delta":
+            q = np.diff(q, axis=0, prepend=np.zeros_like(q[:1]))
+        # Point-major: each trajectory is contiguous.
+        stream = np.ascontiguousarray(q.transpose(1, 2, 3, 0)).reshape(-1)
+
+        conf = np.asarray(body.confidence, dtype=np.float64)
+        conf_q = np.clip(np.round(conf * 255), 0, 255).astype(np.uint8)
+        conf_q[(conf > 0) & (conf_q == 0)] = 1
+        conf_q[mask] = 0
+
+        payload = conf_q.tobytes() + (_byte_shuffle(stream) if self.shuffle else stream.tobytes())
+        head = header_bytes(pose)
+        preamble = _PREAMBLE.pack(
+            _MAGIC,
+            float(body.fps),
+            frames,
+            people,
+            len(head),
+            self.image_step,
+            self.world_step,
+            _PREDICTORS.index(self.predictor),
+            int(self.shuffle),
+        )
+        return preamble + head + pyzstd.compress(payload, self.zstd_level)
+
+    def load(self, blob: bytes) -> Pose:
+        magic, fps, frames, people, head_len, image_step, world_step, predictor, shuffle = _PREAMBLE.unpack_from(blob)
+        if magic != _MAGIC:
+            raise ValueError("not a quantized pose blob")
+        offset = _PREAMBLE.size
+        header = PoseHeader.read(BufferReader(blob[offset : offset + head_len]))
+        payload = pyzstd.decompress(blob[offset + head_len :])
+
+        points = header.total_points()
+        dims = header.num_dims()
+        n_conf = frames * people * points
+        conf = np.frombuffer(payload, dtype=np.uint8, count=n_conf).reshape(frames, people, points)
+        count = n_conf * dims
+        raw = payload[n_conf:]
+        stream = _byte_unshuffle(raw, np.int32, count) if shuffle else np.frombuffer(raw, np.int32, count)
+        q = stream.reshape(people, points, dims, frames).transpose(3, 0, 1, 2).astype(np.int64)
+        if _PREDICTORS[predictor] == "delta":
+            q = np.cumsum(q, axis=0)
+
+        steps = _point_steps(header, image_step, world_step)[None, None, :, None]
+        data = (q * steps).astype(np.float32)
+        confidence = conf.astype(np.float32) / 255
+        data[confidence == 0] = 0
+        return Pose(header, NumPyPoseBody(fps=fps, data=data, confidence=confidence))
