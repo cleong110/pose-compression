@@ -15,6 +15,7 @@ import argparse
 import csv
 import logging
 import os
+import re
 import time
 from collections.abc import Callable, Iterable, Sequence
 from concurrent.futures import ProcessPoolExecutor, as_completed
@@ -34,6 +35,7 @@ from pose_compression.codecs import (
     RawCodec,
     XzCodec,
     ZstdCodec,
+    unit_scale,
 )
 
 log = logging.getLogger(__name__)
@@ -52,18 +54,26 @@ def codec_set(name: str) -> list[Codec]:
         GzipCodec(6),
         ZstdCodec(3),
         ZstdCodec(9),
-        QuantizedPoseCodec(image_step=1 / 16, predictor="none", shuffle=True, zstd_level=9),
-        QuantizedPoseCodec(image_step=1 / 16, predictor="delta", shuffle=False, zstd_level=9),
-        QuantizedPoseCodec(image_step=1 / 16, predictor="delta", shuffle=True, zstd_level=3),
-        QuantizedPoseCodec(image_step=1 / 16, predictor="delta", shuffle=True, zstd_level=9),
-        QuantizedPoseCodec(image_step=1 / 4, predictor="delta", shuffle=True, zstd_level=9),
-        QuantizedPoseCodec(image_step=1.0, world_step=1e-3, predictor="delta", shuffle=True, zstd_level=9),
+        # ablations at 1/16 px: prediction, byte shuffle and zigzag
+        QuantizedPoseCodec(predictor="none", zigzag=False, shuffle=True, zstd_level=9),
+        QuantizedPoseCodec(predictor="delta", zigzag=False, shuffle=False, zstd_level=9),
+        QuantizedPoseCodec(predictor="delta", zigzag=False, shuffle=True, zstd_level=9),
+        QuantizedPoseCodec(predictor="delta", zigzag=True, shuffle=True, zstd_level=3),
+        QuantizedPoseCodec(predictor="delta", zigzag=True, shuffle=True, zstd_level=9),
+        # coarser steps
+        QuantizedPoseCodec(image_step=1 / 4, zstd_level=9),
+        QuantizedPoseCodec(image_step=1.0, world_step=1e-3, zstd_level=9),
+        # skeleton (parent-joint) prediction
+        QuantizedPoseCodec(predictor="parent", zstd_level=9),
+        QuantizedPoseCodec(image_step=1 / 4, predictor="parent", zstd_level=9),
+        QuantizedPoseCodec(image_step=1.0, world_step=1e-3, predictor="parent", zstd_level=9),
     ]
     slow: list[Codec] = [
         ZstdCodec(19),
         Bz2Codec(9),
         XzCodec(6),
-        QuantizedPoseCodec(image_step=1 / 16, predictor="delta", shuffle=True, zstd_level=19),
+        QuantizedPoseCodec(zstd_level=19),
+        QuantizedPoseCodec(predictor="parent", zstd_level=19),
     ]
     return {"fast": fast, "slow": slow, "all": fast + slow}[name]
 
@@ -104,7 +114,10 @@ def best_time(fn: Callable[[], T], repeats: int) -> tuple[T, float]:
 
 
 def compare(original: Pose, loaded: Pose) -> dict[str, float | bool]:
-    """Errors of `loaded` against `original` on unmasked points, split by component kind."""
+    """Errors of `loaded` against `original` on unmasked points, in pixels (image) and metres (world).
+
+    Every dimension counts, z included, converted with :func:`unit_scale`.
+    """
     a = np.ma.getdata(original.body.data).astype(np.float32, copy=False)
     b = np.ma.getdata(loaded.body.data).astype(np.float32, copy=False)
     mask_a = np.ma.getmaskarray(original.body.data)[..., 0]
@@ -112,15 +125,9 @@ def compare(original: Pose, loaded: Pose) -> dict[str, float | bool]:
     if a.shape != b.shape:
         raise ValueError(f"shape changed: {a.shape} -> {b.shape}")
 
-    world = np.zeros(a.shape[2], dtype=bool)
-    offset = 0
-    for component in original.header.components:
-        n = len(component.points)
-        world[offset : offset + n] = "WORLD" in component.name.upper()
-        offset += n
-
+    scale, world = unit_scale(original.header)
+    err = np.abs(a - b) * scale.astype(np.float32)[None, None]
     valid = ~mask_a
-    err = np.abs(a - b)
     image_err = err[:, :, ~world][valid[:, :, ~world]].ravel()
     world_err = err[:, :, world][valid[:, :, world]].ravel()
     conf_err = np.abs(np.asarray(original.body.confidence, np.float64) - np.asarray(loaded.body.confidence, np.float64))
@@ -171,8 +178,9 @@ def benchmark_file(path: Path, root: Path, codecs: Sequence[Codec], repeats: int
     return rows
 
 
-def _worker(path: str, root: str, codecs: str, repeats: int) -> list[dict]:
-    rows = benchmark_file(Path(path), Path(root), codec_set(codecs), repeats)
+def _worker(path: str, root: str, codecs: str, only: str | None, repeats: int) -> list[dict]:
+    chosen = [c for c in codec_set(codecs) if only is None or re.search(only, c.name)]
+    rows = benchmark_file(Path(path), Path(root), chosen, repeats)
     return [asdict(r) for r in rows]
 
 
@@ -200,6 +208,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument("--repeats", type=int, default=1, help="timing repeats per operation; the fastest is kept")
     parser.add_argument("--codecs", choices=CODEC_SETS, default="fast", help="which codec set to run (default: fast)")
+    parser.add_argument("--only", help="regex: keep only codecs whose name matches")
     parser.add_argument("--files", type=Path, help="text file listing pose files (relative to pose_dir) to use")
     parser.add_argument("--limit", type=int, help="only the first N files (for a quick run)")
     args = parser.parse_args(argv)
@@ -217,7 +226,9 @@ def main(argv: Sequence[str] | None = None) -> None:
     rows: list[dict] = []
     failures = 0
     with ProcessPoolExecutor(args.workers) as pool:
-        futures = {pool.submit(_worker, str(p), str(args.pose_dir), args.codecs, args.repeats): p for p in files}
+        futures = {
+            pool.submit(_worker, str(p), str(args.pose_dir), args.codecs, args.only, args.repeats): p for p in files
+        }
         for done, future in enumerate(as_completed(futures), 1):
             try:
                 rows.extend(future.result())

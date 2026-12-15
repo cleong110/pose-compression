@@ -13,6 +13,7 @@ import gzip
 import io
 import lzma
 import struct
+from collections import deque
 from dataclasses import dataclass, field
 from typing import ClassVar, Protocol, runtime_checkable
 
@@ -151,18 +152,56 @@ def header_bytes(pose: Pose) -> bytes:
     return buffer.getvalue()
 
 
-def _point_steps(header: PoseHeader, image_step: float, world_step: float) -> npt.NDArray[np.float64]:
-    """Quantization step per point: world-coordinate components are in metres."""
-    steps = []
+def unit_scale(header: PoseHeader) -> tuple[npt.NDArray[np.float64], npt.NDArray[np.bool_]]:
+    """Per-(point, dim) factor from stored value to a physical unit, and a world-component mask.
+
+    Follows how pose-format writes MediaPipe Holistic (``utils/holistic.py``):
+
+    * image components store x, y in pixels but z *unscaled* (MediaPipe's normalized
+      depth, roughly in units of image width), so ``z * width`` is in pixels;
+    * ``*WORLD*`` components store x and y multiplied by width and height, and z in
+      metres, so ``x / width``, ``y / height`` and ``z`` are metres.
+
+    Image components come out in pixels, world components in metres.
+    """
+    width = float(header.dimensions.width or 1)
+    height = float(header.dimensions.height or 1)
+    dims = header.num_dims()
+    scales, world = [], []
     for component in header.components:
-        step = world_step if "WORLD" in component.name.upper() else image_step
-        steps.extend([step] * len(component.points))
-    return np.asarray(steps, dtype=np.float64)
+        is_world = "WORLD" in component.name.upper()
+        scale = np.ones(dims)
+        if is_world:
+            scale[0] = 1 / width
+            if dims > 1:
+                scale[1] = 1 / height
+        elif dims > 2:
+            scale[2] = width
+        scales.extend([scale] * len(component.points))
+        world.extend([is_world] * len(component.points))
+    return np.asarray(scales), np.asarray(world)
+
+
+def coordinate_steps(header: PoseHeader, image_step: float, world_step: float) -> npt.NDArray[np.float64]:
+    """Quantization step per (point, dim) in stored units: ``image_step`` px or ``world_step`` m."""
+    scale, world = unit_scale(header)
+    physical = np.where(world[:, None], world_step, image_step)
+    return physical / scale
 
 
 def _byte_shuffle(a: npt.NDArray[np.int32]) -> bytes:
     """Group byte k of every value together, so the high (mostly zero) bytes form long runs."""
     return np.ascontiguousarray(a.view(np.uint8).reshape(-1, a.itemsize).T).tobytes()
+
+
+def _zigzag(a: npt.NDArray[np.int32]) -> npt.NDArray[np.int32]:
+    """Map signed to unsigned (0, -1, 1, -2, ... -> 0, 1, 2, 3, ...): small magnitudes keep zero high bytes."""
+    return ((a << 1) ^ (a >> 31)).view(np.int32)
+
+
+def _unzigzag(z: npt.NDArray[np.int32]) -> npt.NDArray[np.int32]:
+    u = z.view(np.uint32)
+    return ((u >> 1).view(np.int32)) ^ -(u & 1).view(np.int32)
 
 
 def _byte_unshuffle(b: bytes, dtype: npt.DTypeLike, count: int) -> npt.NDArray:
@@ -172,13 +211,59 @@ def _byte_unshuffle(b: bytes, dtype: npt.DTypeLike, count: int) -> npt.NDArray:
 
 
 # Blob layout (all little-endian):
-#   magic b"PQZ1", float fps, uint32 frames, uint16 people, uint32 header_len,
-#   float64 image_step, float64 world_step, uint8 predictor, uint8 shuffle,
-#   header bytes, then one zstd frame holding:
-#   confidence as uint8 (frames, people, points), then the coordinate stream.
-_MAGIC = b"PQZ1"
+#   magic b"PQZ2", float fps, uint32 frames, uint16 people, uint32 header_len,
+#   float64 image_step, float64 world_step, uint8 predictor, uint8 flags (bit 0 shuffle, bit 1 zigzag),
+#   header bytes, float64 step per (point, dim) as used (so decoding needs no unit conventions),
+#   then one zstd frame holding: confidence as uint8 (frames, people, points), then the coordinate stream.
+_MAGIC = b"PQZ2"
 _PREAMBLE = struct.Struct("<4sfIHIddBB")
-_PREDICTORS = ("none", "delta")
+_PREDICTORS = ("none", "delta", "parent")
+
+# Where each MediaPipe Holistic sub-skeleton hangs off the body pose: (component, point) of the parent
+# of its point 0. Components not listed (and unknown formats) start a tree of their own.
+_ATTACH = {
+    "FACE_LANDMARKS": ("POSE_LANDMARKS", 0),  # nose
+    "LEFT_HAND_LANDMARKS": ("POSE_LANDMARKS", 15),  # left wrist
+    "RIGHT_HAND_LANDMARKS": ("POSE_LANDMARKS", 16),  # right wrist
+}
+
+
+def skeleton_tree(header: PoseHeader) -> tuple[npt.NDArray[np.int64], list[npt.NDArray[np.int64]]]:
+    """A spanning tree over all points, from a breadth-first walk of each component's limbs.
+
+    Returns each point's parent (-1 for roots) and the points grouped by depth, so that
+    every parent sits in an earlier group than its children.
+    """
+    offsets, offset = {}, 0
+    for component in header.components:
+        offsets[component.name] = offset
+        offset += len(component.points)
+    parent = np.full(offset, -1, dtype=np.int64)
+    for component in header.components:
+        base, n = offsets[component.name], len(component.points)
+        neighbours: dict[int, list[int]] = {i: [] for i in range(n)}
+        for a, b in component.limbs:
+            neighbours[a].append(b)
+            neighbours[b].append(a)
+        if component.name in _ATTACH and _ATTACH[component.name][0] in offsets:
+            target, point = _ATTACH[component.name]
+            parent[base] = offsets[target] + point
+        seen, queue = {0}, deque([0])
+        while queue:
+            u = queue.popleft()
+            for v in sorted(neighbours[u]):
+                if v not in seen:
+                    seen.add(v)
+                    parent[base + v] = base + u
+                    queue.append(v)
+    depth = np.zeros(offset, dtype=np.int64)
+    for i in range(offset):  # follow parents to the root; trees are shallow
+        j, d = i, 0
+        while parent[j] >= 0:
+            j, d = parent[j], d + 1
+        depth[i] = d
+    levels = [np.flatnonzero(depth == d) for d in range(1, int(depth.max(initial=0)) + 1)]
+    return parent, levels
 
 
 @dataclass(frozen=True)
@@ -186,19 +271,27 @@ class QuantizedPoseCodec:
     """Fixed-point quantization, optional temporal prediction, then zstd.
 
     * Coordinates are rounded to ``image_step`` (pixels) or ``world_step`` (metres,
-      for ``*WORLD*`` components). Max error is half a step.
+      for ``*WORLD*`` components), per dimension; see :func:`unit_scale` for how
+      pose-format's units map to pixels and metres. Max error is half a step.
     * Masked points are encoded as a hold of the previous frame's value, so they
       cost almost nothing; the mask is restored from confidence (pose-format masks
       exactly the points whose confidence is 0).
     * Confidence is stored in 8 bits; any positive value maps to at least 1, so the
       mask round-trips exactly.
     * ``predictor="delta"`` stores frame-to-frame differences per trajectory.
+      ``predictor="parent"`` stores each point's frame-to-frame difference minus its
+      parent joint's (see :func:`skeleton_tree`): fingers move with the hand, the hand
+      with the wrist, so most of the motion is shared.
+    * ``zigzag`` maps signed values to unsigned, so small negative numbers do not fill
+      the high bytes with 0xFF. Without it, byte shuffling after a delta predictor
+      works against you.
     """
 
     image_step: float = 1 / 16
     world_step: float = 1e-4
     predictor: str = "delta"
     shuffle: bool = True
+    zigzag: bool = True
     zstd_level: int = 19
     lossless: ClassVar[bool] = False
     name: str = field(init=False)
@@ -212,7 +305,8 @@ class QuantizedPoseCodec:
         object.__setattr__(
             self,
             "name",
-            f"quant-{step}-{self.predictor}{'-shuf' if self.shuffle else ''}-zstd{self.zstd_level}",
+            f"quant-{step}-{self.predictor}{'-zz' if self.zigzag else ''}{'-shuf' if self.shuffle else ''}"
+            f"-zstd{self.zstd_level}",
         )
 
     def encode(self, pose_bytes: bytes) -> bytes:
@@ -231,17 +325,23 @@ class QuantizedPoseCodec:
         for t in range(1, frames):
             held[t][mask[t]] = held[t - 1][mask[t]]
 
-        steps = _point_steps(pose.header, self.image_step, self.world_step).astype(np.float32)
-        held /= steps[None, None, :, None]
+        steps = coordinate_steps(pose.header, self.image_step, self.world_step)
+        held /= steps.astype(np.float32)[None, None]
         np.round(held, out=held)
         if np.abs(held).max(initial=0) >= 2**31:
             raise OverflowError("quantized coordinates do not fit in int32; use a larger step")
         q = held.astype(np.int32)
         del held
-        if self.predictor == "delta":
+        if self.predictor in ("delta", "parent"):
             q = np.diff(q, axis=0, prepend=np.zeros_like(q[:1]))
+        if self.predictor == "parent":
+            parent, _ = skeleton_tree(pose.header)
+            child = np.flatnonzero(parent >= 0)
+            q[:, :, child] -= q[:, :, parent[child]]
         # Point-major: each trajectory is contiguous.
         stream = np.ascontiguousarray(q.transpose(1, 2, 3, 0)).reshape(-1)
+        if self.zigzag:
+            stream = _zigzag(stream)
 
         conf = np.asarray(body.confidence, dtype=np.float64)
         conf_q = np.clip(np.round(conf * 255), 0, 255).astype(np.uint8)
@@ -259,31 +359,39 @@ class QuantizedPoseCodec:
             self.image_step,
             self.world_step,
             _PREDICTORS.index(self.predictor),
-            int(self.shuffle),
+            int(self.shuffle) | int(self.zigzag) << 1,
         )
-        return preamble + head + pyzstd.compress(payload, self.zstd_level)
+        return preamble + head + steps.astype("<f8").tobytes() + pyzstd.compress(payload, self.zstd_level)
 
     def load(self, blob: bytes) -> Pose:
-        magic, fps, frames, people, head_len, image_step, world_step, predictor, shuffle = _PREAMBLE.unpack_from(blob)
+        magic, fps, frames, people, head_len, image_step, world_step, predictor, flags = _PREAMBLE.unpack_from(blob)
         if magic != _MAGIC:
             raise ValueError("not a quantized pose blob")
         offset = _PREAMBLE.size
         header = PoseHeader.read(BufferReader(blob[offset : offset + head_len]))
-        payload = pyzstd.decompress(blob[offset + head_len :])
-
+        offset += head_len
         points = header.total_points()
         dims = header.num_dims()
+        steps = np.frombuffer(blob, dtype="<f8", count=points * dims, offset=offset).reshape(points, dims)
+        payload = pyzstd.decompress(blob[offset + steps.nbytes :])
+
         n_conf = frames * people * points
         conf = np.frombuffer(payload, dtype=np.uint8, count=n_conf).reshape(frames, people, points)
         count = n_conf * dims
         raw = payload[n_conf:]
+        shuffle, zigzag = bool(flags & 1), bool(flags & 2)
         stream = _byte_unshuffle(raw, np.int32, count) if shuffle else np.frombuffer(raw, np.int32, count)
+        if zigzag:
+            stream = _unzigzag(stream)
         q = stream.reshape(people, points, dims, frames).transpose(3, 0, 1, 2).astype(np.int64)
-        if _PREDICTORS[predictor] == "delta":
+        if _PREDICTORS[predictor] == "parent":
+            parent, levels = skeleton_tree(header)
+            for level in levels:  # parents are restored before their children
+                q[:, :, level] += q[:, :, parent[level]]
+        if _PREDICTORS[predictor] in ("delta", "parent"):
             q = np.cumsum(q, axis=0)
 
-        steps = _point_steps(header, image_step, world_step)[None, None, :, None]
-        data = (q * steps).astype(np.float32)
+        data = (q * steps[None, None]).astype(np.float32)
         confidence = conf.astype(np.float32) / 255
         data[confidence == 0] = 0
         return Pose(header, NumPyPoseBody(fps=fps, data=data, confidence=confidence))

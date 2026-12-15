@@ -21,7 +21,8 @@ from pose_compression.codecs import (
 
 def _component(name: str, n: int) -> PoseHeaderComponent:
     points = [f"p{i}" for i in range(n)]
-    return PoseHeaderComponent(name=name, points=points, limbs=[], colors=[(255, 0, 0)], point_format="XYZC")
+    limbs = [(0, 1), (1, 2), (0, 3), (3, 4)][: max(n - 1, 0)]  # a small branching chain
+    return PoseHeaderComponent(name=name, points=points, limbs=limbs, colors=[(255, 0, 0)], point_format="XYZC")
 
 
 @pytest.fixture
@@ -33,8 +34,10 @@ def pose_bytes() -> bytes:
         components=[_component("POSE_LANDMARKS", 5), _component("POSE_WORLD_LANDMARKS", 5)],
     )
     frames = 40
-    image = np.cumsum(rng.normal(0, 2, (frames, 1, 5, 3)), axis=0) + [960, 540, 0]
-    world = np.cumsum(rng.normal(0, 0.005, (frames, 1, 5, 3)), axis=0)
+    # Units as pose-format writes MediaPipe Holistic: image x, y in pixels and z unscaled
+    # (fractions of width); world x, y multiplied by width and height, world z in metres.
+    image = np.cumsum(rng.normal(0, [2, 2, 0.002], (frames, 1, 5, 3)), axis=0) + [960, 540, 0]
+    world = np.cumsum(rng.normal(0, 0.005, (frames, 1, 5, 3)), axis=0) * [1920, 1080, 1]
     data = np.concatenate([image, world], axis=2).astype(np.float32)
     confidence = rng.uniform(0, 1, (frames, 1, 10)).astype(np.float32)
     confidence[5:12, :, 2] = 0  # a gap: masked points
@@ -52,15 +55,19 @@ def test_lossless_codecs_round_trip_bytes(codec, pose_bytes: bytes) -> None:
     assert compare(Pose.read(pose_bytes), loaded)["image_max_err"] == 0
 
 
-@pytest.mark.parametrize("predictor", ["none", "delta"])
+@pytest.mark.parametrize("predictor", ["none", "delta", "parent"])
 @pytest.mark.parametrize("shuffle", [False, True])
+@pytest.mark.parametrize("zigzag", [False, True])
 @pytest.mark.parametrize("image_step", [1 / 16, 1.0])
 def test_quantized_codec_error_is_within_half_a_step(
-    pose_bytes: bytes, predictor: str, shuffle: bool, image_step: float
+    pose_bytes: bytes, predictor: str, shuffle: bool, zigzag: bool, image_step: float
 ) -> None:
-    codec = QuantizedPoseCodec(image_step=image_step, world_step=1e-4, predictor=predictor, shuffle=shuffle)
+    codec = QuantizedPoseCodec(
+        image_step=image_step, world_step=1e-4, predictor=predictor, shuffle=shuffle, zigzag=zigzag
+    )
     original = Pose.read(pose_bytes)
     errors = compare(original, codec.load(codec.encode(pose_bytes)))
+    # errors are in pixels (z converted with the image width) and metres;
     # float32 storage of the reconstruction adds a little on top of the half step
     assert errors["image_max_err"] <= image_step / 2 + 1e-3
     assert errors["world_max_err"] <= 1e-4 / 2 + 1e-6
@@ -82,3 +89,40 @@ def test_quantized_codec_rejects_bad_parameters() -> None:
         QuantizedPoseCodec(predictor="cubic")
     with pytest.raises(ValueError):
         QuantizedPoseCodec(image_step=0)
+
+
+def test_zigzag_round_trips_int32_extremes() -> None:
+    from pose_compression.codecs import _unzigzag, _zigzag
+
+    a = np.array([0, -1, 1, -2, 2, 2**31 - 1, -(2**31)], dtype=np.int32)
+    assert np.array_equal(_unzigzag(_zigzag(a)), a)
+    assert list(_zigzag(a[:5]).view(np.uint32)) == [0, 1, 2, 3, 4]
+
+
+def test_steps_follow_pose_format_units(pose_bytes: bytes) -> None:
+    from pose_compression.codecs import coordinate_steps
+
+    header = Pose.read(pose_bytes).header
+    steps = coordinate_steps(header, image_step=1 / 16, world_step=1e-4)
+    np.testing.assert_allclose(steps[0], [1 / 16, 1 / 16, 1 / 16 / 1920])  # image: px, px, width-normalized z
+    np.testing.assert_allclose(steps[5], [1e-4 * 1920, 1e-4 * 1080, 1e-4])  # world: m*width, m*height, m
+
+
+def test_quantized_codec_keeps_image_z_precision(pose_bytes: bytes) -> None:
+    original = Pose.read(pose_bytes)
+    loaded = QuantizedPoseCodec(image_step=1.0).load(QuantizedPoseCodec(image_step=1.0).encode(pose_bytes))
+    z_err = np.abs(np.ma.getdata(original.body.data)[..., :5, 2] - np.ma.getdata(loaded.body.data)[..., :5, 2])
+    valid = ~np.ma.getmaskarray(original.body.data)[..., :5, 0]
+    assert z_err[valid].max() * 1920 <= 0.5 + 1e-3
+
+
+def test_skeleton_tree_orders_parents_before_children(pose_bytes: bytes) -> None:
+    from pose_compression.codecs import skeleton_tree
+
+    parent, levels = skeleton_tree(Pose.read(pose_bytes).header)
+    assert list(parent[:5]) == [-1, 0, 1, 0, 3]
+    done = set(np.flatnonzero(parent < 0))
+    for level in levels:
+        assert all(parent[i] in done for i in level)
+        done.update(level.tolist())
+    assert done == set(range(len(parent)))

@@ -56,20 +56,21 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--subset-codecs",
         nargs="+",
-        default=["zstd-3", "quant-0.0625px-delta-shuf-zstd9", "quant-1px-delta-shuf-zstd9"],
+        default=["zstd-3", "quant-0.0625px-delta-zz-shuf-zstd9", "quant-1px-delta-zz-shuf-zstd9"],
     )
     args = parser.parse_args(argv)
 
-    sections = []
-    for csv in args.csvs:
-        df = pd.read_csv(csv)
-        n_files = df.file.nunique()
-        sections.append(f"## {csv.name}: {n_files} files, {df.drop_duplicates('file').raw_bytes.sum() / 1e9:.1f} GB\n")
-        sections.append(codec_summary(df).to_markdown(floatfmt=".3g") + "\n")
-        present = [c for c in args.subset_codecs if c in set(df.codec)]
-        if present:
-            sections.append("### Total ratio by language subset\n")
-            sections.append(subset_ratios(df, present).to_markdown(floatfmt=".3g") + "\n")
+    df = pd.concat([pd.read_csv(csv) for csv in args.csvs], ignore_index=True)
+    df = df.drop_duplicates(["file", "codec"], keep="last")
+    sections = [
+        f"# {df.file.nunique()} files, {df.drop_duplicates('file').raw_bytes.sum() / 1e9:.1f} GB\n",
+        "Codecs run on a subsample report only those files: compare `files` before comparing rows.\n",
+        codec_summary(df).to_markdown(floatfmt=".3g") + "\n",
+    ]
+    present = [c for c in args.subset_codecs if c in set(df.codec)]
+    if present:
+        sections.append("## Total ratio by language subset\n")
+        sections.append(subset_ratios(df, present).to_markdown(floatfmt=".3g") + "\n")
     args.out.write_text("\n".join(sections))
 
 
