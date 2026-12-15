@@ -21,12 +21,12 @@ as x and y.
 | zstd-19 | 51 | 1.53 | 83.4 | 4.5 | 378 | lossless |
 | xz-6 | 51 | 1.79 | 71.6 | 2.9 | 51 | lossless |
 | quantize 1/16 px, frame delta, zstd-9 | 254 | 6.00 | 21.3 | 107 | 209 | 0.032 px, 0.05 mm |
-| **quantize 1/16 px, skeleton delta, zstd-9** | 254 | **8.54** | 15.0 | 71 | 170 | 0.032 px, 0.05 mm |
-| quantize 1/16 px, z 1 px, skeleton delta, zstd-9 (default) | 254 | 9.94 | 12.9 | 70 | 170 | x/y 0.032 px, z 0.5 px, 0.05 mm |
-| quantize 1/16 px, no image z, skeleton delta, zstd-9 | 254 | 11.9 | 10.7 | 74 | 167 | x/y 0.032 px, z dropped, 0.05 mm |
-| quantize 1/4 px, skeleton delta, zstd-9 | 254 | 12.1 | 10.6 | 72 | 174 | 0.125 px, 0.05 mm |
-| quantize 1/4 px, z 1 px, skeleton delta, zstd-9 | 254 | 13.1 | 9.8 | 71 | 175 | x/y 0.125 px, z 0.5 px, 0.05 mm |
-| quantize 1 px, skeleton delta, zstd-9 | 254 | 18.2 | 7.0 | 76 | 179 | 0.5 px, 0.5 mm |
+| **quantize 1/16 px, skeleton delta, zstd-9** | 254 | **8.72** | 14.7 | 64 | 154 | 0.032 px, 0.05 mm |
+| quantize 1/16 px, z 1 px, skeleton delta, zstd-9 (default) | 254 | 10.2 | 12.6 | 65 | 158 | x/y 0.032 px, z 0.5 px, 0.05 mm |
+| quantize 1/16 px, no image z, skeleton delta, zstd-9 | 254 | 12.2 | 10.5 | 70 | 161 | x/y 0.032 px, z dropped, 0.05 mm |
+| quantize 1/4 px, skeleton delta, zstd-9 | 254 | 12.4 | 10.3 | 65 | 159 | 0.125 px, 0.05 mm |
+| quantize 1/4 px, z 1 px, skeleton delta, zstd-9 | 254 | 13.5 | 9.5 | 67 | 164 | x/y 0.125 px, z 0.5 px, 0.05 mm |
+| quantize 1 px, skeleton delta, zstd-9 | 254 | 19.0 | 6.8 | 68 | 164 | 0.5 px, 0.5 mm |
 
 "load" is compressed blob to `Pose` object, so for gzip/zstd it includes `Pose.read`. Throughput is per core,
 with three files processed in parallel on a 4-core machine. The full table (with ablations), per-language ratios
@@ -40,27 +40,77 @@ What matters, in order:
 2. **Zigzag before byte shuffling.** Without it, small negative deltas fill the high bytes with 0xFF and
    delta coding loses to no prediction at all (4.2x against 4.9x; with zigzag, 6.0x).
 3. **Skeleton prediction.** Storing each joint's frame-to-frame motion minus its parent joint's (fingers move with
-   the hand, the hand with the wrist) takes 30% fewer bytes than plain frame deltas (8.5x against 6.0x).
+   the hand, the hand with the wrist) takes 31% fewer bytes than plain frame deltas (8.7x against 6.0x).
 4. The step size. Each halving of the step costs about one bit per value.
-5. **Image z.** At 1/16 px it takes about 28% of the output, for MediaPipe's least reliable dimension (noisy, see
+5. **Image z.** At 1/16 px it takes about 29% of the output, for MediaPipe's least reliable dimension (noisy, see
    [sign-vq#3](https://github.com/sign-language-processing/sign-vq/issues/3); Holistic's body z is on a different
    scale from face and hand z, see [mediapipe#3818](https://github.com/google-ai-edge/mediapipe/issues/3818)).
-   `QuantizedPoseCodec` therefore defaults to `image_z_step=1.0` (1 px after scaling by width: 9.9x). Pass
-   `image_z_step=None` to use the x/y step, or `drop_image_z=True` to store no image z (11.9x). SignCLIP and the
+   `QuantizedPoseCodec` therefore defaults to `image_z_step=1.0` (1 px after scaling by width: 10.2x). Pass
+   `image_z_step=None` to use the x/y step, or `drop_image_z=True` to store no image z (12.2x). SignCLIP and the
    segmentation model take z as input, so check a downstream task before dropping it.
 
-Things that did not pay off: higher zstd levels (19 against 9: +3%, 11x slower to encode), DCT over 1 s chunks (FAST-style),
+Things that did not pay off: higher zstd levels (19 against 9: +3%, 13x slower to encode), DCT over 1 s chunks (FAST-style),
 per-clip PCA, x265 on a coordinate grid, and smoothing before quantizing (2-3% at 24-30 fps, 7-9% at 60 fps:
 most frame-to-frame change at these frame rates is real motion, not jitter).
+
+### Figures
+
+Made by [`scripts/make_figures.py`](scripts/make_figures.py) from the results above and one clip (Estonian Sign
+Language, Mark 14:3-9, 25 fps).
+
+**What each predictor stores.** The codec never stores positions directly. With frame deltas it stores how far each
+point moved since the last frame; with the skeleton predictor it stores how much *more* it moved than its parent
+joint. For a fingertip most motion is the whole hand moving, so the residual is far smaller, and smaller integers
+take fewer bytes after zstd.
+
+![Fingertip x position, its frame delta, and its skeleton residual over 4 seconds](docs/figures/technique_signals.png)
+
+**The skeleton.** Parents come from a breadth-first walk of each component's limbs from point 0. Hands hang off the
+body-pose wrists and the face off the nose. MediaPipe's body limbs form three separate groups (head, mouth, and
+torso with arms and legs); groups the walk can't reach hang off point 0, so shoulder, elbow and wrist form a chain.
+
+![One frame with parent-to-child arrows on the upper body and both hands](docs/figures/skeleton_tree.png)
+
+**Why zigzag.** Byte shuffling stores all lowest bytes together, then all second bytes, and so on, so zstd sees
+long runs of zeros in the high bytes. A delta of -1 in two's complement is 0xFFFFFFFF, which ruins those runs;
+zigzag maps 0, -1, 1, -2, ... to 0, 1, 2, 3, ... so small magnitudes keep their high bytes zero.
+
+![Compressed size of each byte plane of the frame-delta stream, with and without zigzag](docs/figures/zigzag_byte_planes.png)
+
+**Each step, cumulative.** Quantizing does most of the work; delta coding only helps once zigzag is on; the skeleton
+predictor and a coarser image z each add a further step.
+
+![Compression ratio after each step, from raw to no image z](docs/figures/ablation_ladder.png)
+
+**Precision against size.** Max error is half the step. The gap between the delta and skeleton curves holds at
+every step size.
+
+![Compression ratio against x/y step for frame delta, skeleton, and skeleton with 1 px z](docs/figures/ratio_vs_step.png)
+
+**Speed.** General-purpose compressors either run fast and barely shrink the file (zstd, gzip) or run slowly for
+a little more (xz). The pose-aware codecs are both smaller and fast enough; zstd-19 on top buys 3% for 13x the time.
+
+![Compression ratio against encode throughput, log scale](docs/figures/ratio_vs_speed.png)
+
+**By language.** The ranking holds in every OSB subset. The three 60 fps subsets (ins, sqs, nsp) compress best,
+since consecutive frames are closer together.
+
+![Per-language compression ratio for zstd-3, frame delta and skeleton with 1 px z](docs/figures/ratio_by_language.png)
+
+**Smoothing.** A Savitzky-Golay filter before quantizing saves 2-3% (window 5) at 24-30 fps and 7-9% at 60 fps, and
+changes the poses. Not worth it as a default.
+
+![Size saved by smoothing against frame rate](docs/figures/smoothing_vs_fps.png)
 
 Reproduce:
 
 ```bash
-pip install -e ".[report,fetch]"
+pip install -e ".[report,fetch,figures]"
 python scripts/fetch_osb_sample.py results/osb-2026-12/sample.csv data/osb
 python -m pose_compression.benchmark data/osb --out fast.csv --codecs fast
 python -m pose_compression.benchmark data/osb --files results/osb-2026-12/slow_subsample.txt --out slow.csv --codecs slow
 python -m pose_compression.report fast.csv slow.csv --out report.md
+python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 ```
 
 ## Compression schemes to try:

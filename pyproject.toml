@@ -17,6 +17,7 @@ dependencies = [
 
 [project.optional-dependencies]
 report = ["pandas>=2.0", "tabulate>=0.9"]
+figures = ["matplotlib>=3.8", "pandas>=2.0"]
 fetch = ["requests>=2.31"]
 dev = ["pytest>=8", "ruff>=0.6"]
 
