@@ -49,31 +49,37 @@ def codec_set(name: str) -> list[Codec]:
     """Codecs to run. "fast" suits every file; "slow" (minutes per 100 MB) suits a subsample."""
     if name not in CODEC_SETS:
         raise ValueError(f"codec set must be one of {CODEC_SETS}, got {name!r}")
+    # The ablations keep image z at the x/y step (image_z_step=None), as in results/osb-2026-12.
+    same_z = {"image_z_step": None}
     fast: list[Codec] = [
         RawCodec(),
         GzipCodec(6),
         ZstdCodec(3),
         ZstdCodec(9),
         # ablations at 1/16 px: prediction, byte shuffle and zigzag
-        QuantizedPoseCodec(predictor="none", zigzag=False, shuffle=True, zstd_level=9),
-        QuantizedPoseCodec(predictor="delta", zigzag=False, shuffle=False, zstd_level=9),
-        QuantizedPoseCodec(predictor="delta", zigzag=False, shuffle=True, zstd_level=9),
-        QuantizedPoseCodec(predictor="delta", zigzag=True, shuffle=True, zstd_level=3),
-        QuantizedPoseCodec(predictor="delta", zigzag=True, shuffle=True, zstd_level=9),
+        QuantizedPoseCodec(predictor="none", zigzag=False, shuffle=True, zstd_level=9, **same_z),
+        QuantizedPoseCodec(predictor="delta", zigzag=False, shuffle=False, zstd_level=9, **same_z),
+        QuantizedPoseCodec(predictor="delta", zigzag=False, shuffle=True, zstd_level=9, **same_z),
+        QuantizedPoseCodec(predictor="delta", zigzag=True, shuffle=True, zstd_level=3, **same_z),
+        QuantizedPoseCodec(predictor="delta", zigzag=True, shuffle=True, zstd_level=9, **same_z),
         # coarser steps
-        QuantizedPoseCodec(image_step=1 / 4, zstd_level=9),
-        QuantizedPoseCodec(image_step=1.0, world_step=1e-3, zstd_level=9),
+        QuantizedPoseCodec(image_step=1 / 4, zstd_level=9, **same_z),
+        QuantizedPoseCodec(image_step=1.0, world_step=1e-3, zstd_level=9, **same_z),
         # skeleton (parent-joint) prediction
+        QuantizedPoseCodec(predictor="parent", zstd_level=9, **same_z),
+        QuantizedPoseCodec(image_step=1 / 4, predictor="parent", zstd_level=9, **same_z),
+        QuantizedPoseCodec(image_step=1.0, world_step=1e-3, predictor="parent", zstd_level=9, **same_z),
+        # default z step (1 px)
         QuantizedPoseCodec(predictor="parent", zstd_level=9),
         QuantizedPoseCodec(image_step=1 / 4, predictor="parent", zstd_level=9),
-        QuantizedPoseCodec(image_step=1.0, world_step=1e-3, predictor="parent", zstd_level=9),
+        QuantizedPoseCodec(predictor="parent", zstd_level=9, drop_image_z=True),
     ]
     slow: list[Codec] = [
         ZstdCodec(19),
         Bz2Codec(9),
         XzCodec(6),
-        QuantizedPoseCodec(zstd_level=19),
-        QuantizedPoseCodec(predictor="parent", zstd_level=19),
+        QuantizedPoseCodec(zstd_level=19, **same_z),
+        QuantizedPoseCodec(predictor="parent", zstd_level=19, **same_z),
     ]
     return {"fast": fast, "slow": slow, "all": fast + slow}[name]
 
@@ -98,6 +104,8 @@ class Row:
     mask_equal: bool
     image_max_err: float
     image_p99_err: float
+    image_xy_max_err: float
+    image_z_max_err: float
     world_max_err: float
     conf_max_err: float
 
@@ -116,7 +124,8 @@ def best_time(fn: Callable[[], T], repeats: int) -> tuple[T, float]:
 def compare(original: Pose, loaded: Pose) -> dict[str, float | bool]:
     """Errors of `loaded` against `original` on unmasked points, in pixels (image) and metres (world).
 
-    Every dimension counts, z included, converted with :func:`unit_scale`.
+    Every dimension counts, z included, converted with :func:`unit_scale`; image x/y and image z
+    maxima are also reported separately.
     """
     a = np.ma.getdata(original.body.data).astype(np.float32, copy=False)
     b = np.ma.getdata(loaded.body.data).astype(np.float32, copy=False)
@@ -128,13 +137,16 @@ def compare(original: Pose, loaded: Pose) -> dict[str, float | bool]:
     scale, world = unit_scale(original.header)
     err = np.abs(a - b) * scale.astype(np.float32)[None, None]
     valid = ~mask_a
-    image_err = err[:, :, ~world][valid[:, :, ~world]].ravel()
+    image_points = err[:, :, ~world][valid[:, :, ~world]]  # (n, dims)
+    image_err = image_points.ravel()
     world_err = err[:, :, world][valid[:, :, world]].ravel()
     conf_err = np.abs(np.asarray(original.body.confidence, np.float64) - np.asarray(loaded.body.confidence, np.float64))
     return {
         "mask_equal": bool(np.array_equal(mask_a, mask_b)),
         "image_max_err": float(image_err.max(initial=0.0)),
         "image_p99_err": float(np.percentile(image_err, 99)) if image_err.size else 0.0,
+        "image_xy_max_err": float(image_points[:, :2].max(initial=0.0)),
+        "image_z_max_err": float(image_points[:, 2:].max(initial=0.0)),
         "world_max_err": float(world_err.max(initial=0.0)),
         "conf_max_err": float(conf_err.max(initial=0.0)),
     }

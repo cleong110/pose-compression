@@ -29,6 +29,8 @@ def codec_summary(df: pd.DataFrame) -> pd.DataFrame:
             "encode MB/s": g.raw_bytes.sum() / MB / g.encode_s.sum(),
             "load MB/s": g.raw_bytes.sum() / MB / g.load_s.sum(),
             "max err px": g.image_max_err.max(),
+            "max x/y err px": g.image_xy_max_err.max() if "image_xy_max_err" in df else float("nan"),
+            "max z err px": g.image_z_max_err.max() if "image_z_max_err" in df else float("nan"),
             "p99 err px (worst file)": g.image_p99_err.max(),
             "max world err mm": 1000 * g.world_max_err.max(),
             "all round-trips ok": g.roundtrip_ok.all() & g.mask_equal.all(),
@@ -56,7 +58,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument(
         "--subset-codecs",
         nargs="+",
-        default=["zstd-3", "quant-0.0625px-delta-zz-shuf-zstd9", "quant-1px-delta-zz-shuf-zstd9"],
+        default=["zstd-3", "quant-0.0625px-delta-zz-shuf-zstd9", "quant-0.0625px-z1px-parent-zz-shuf-zstd9"],
     )
     args = parser.parse_args(argv)
 

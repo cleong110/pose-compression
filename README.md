@@ -10,7 +10,8 @@ I'm curious to investigate whether we can compress [.pose files](https://pose-fo
 [bible-nlp/sign-bibles](https://huggingface.co/datasets/bible-nlp/sign-bibles) (one West Bengal sample has no pose
 file). Slow codecs ran on 3 files per subset (51 files, 4.4 GB). Every lossless codec gave back the exact bytes;
 every lossy one kept the mask exactly. Errors cover all three dimensions, in pixels for image landmarks (z converted
-with the image width) and millimetres for world landmarks.
+with the image width) and millimetres for world landmarks. Unless the row says otherwise, image z uses the same step
+as x and y.
 
 | codec | files | ratio (total) | bits/point/frame | encode MB/s | load MB/s | max error |
 |:--|--:|--:|--:|--:|--:|:--|
@@ -21,7 +22,10 @@ with the image width) and millimetres for world landmarks.
 | xz-6 | 51 | 1.79 | 71.6 | 2.9 | 51 | lossless |
 | quantize 1/16 px, frame delta, zstd-9 | 254 | 6.00 | 21.3 | 107 | 209 | 0.032 px, 0.05 mm |
 | **quantize 1/16 px, skeleton delta, zstd-9** | 254 | **8.54** | 15.0 | 71 | 170 | 0.032 px, 0.05 mm |
+| quantize 1/16 px, z 1 px, skeleton delta, zstd-9 (default) | 254 | 9.94 | 12.9 | 70 | 170 | x/y 0.032 px, z 0.5 px, 0.05 mm |
+| quantize 1/16 px, no image z, skeleton delta, zstd-9 | 254 | 11.9 | 10.7 | 74 | 167 | x/y 0.032 px, z dropped, 0.05 mm |
 | quantize 1/4 px, skeleton delta, zstd-9 | 254 | 12.1 | 10.6 | 72 | 174 | 0.125 px, 0.05 mm |
+| quantize 1/4 px, z 1 px, skeleton delta, zstd-9 | 254 | 13.1 | 9.8 | 71 | 175 | x/y 0.125 px, z 0.5 px, 0.05 mm |
 | quantize 1 px, skeleton delta, zstd-9 | 254 | 18.2 | 7.0 | 76 | 179 | 0.5 px, 0.5 mm |
 
 "load" is compressed blob to `Pose` object, so for gzip/zstd it includes `Pose.read`. Throughput is per core,
@@ -38,6 +42,12 @@ What matters, in order:
 3. **Skeleton prediction.** Storing each joint's frame-to-frame motion minus its parent joint's (fingers move with
    the hand, the hand with the wrist) takes 30% fewer bytes than plain frame deltas (8.5x against 6.0x).
 4. The step size. Each halving of the step costs about one bit per value.
+5. **Image z.** At 1/16 px it takes about 28% of the output, for MediaPipe's least reliable dimension (noisy, see
+   [sign-vq#3](https://github.com/sign-language-processing/sign-vq/issues/3); Holistic's body z is on a different
+   scale from face and hand z, see [mediapipe#3818](https://github.com/google-ai-edge/mediapipe/issues/3818)).
+   `QuantizedPoseCodec` therefore defaults to `image_z_step=1.0` (1 px after scaling by width: 9.9x). Pass
+   `image_z_step=None` to use the x/y step, or `drop_image_z=True` to store no image z (11.9x). SignCLIP and the
+   segmentation model take z as input, so check a downstream task before dropping it.
 
 Things that did not pay off: higher zstd levels (19 against 9: +3%, 11x slower to encode), DCT over 1 s chunks (FAST-style),
 per-clip PCA, x265 on a coordinate grid, and smoothing before quantizing (2-3% at 24-30 fps, 7-9% at 60 fps:

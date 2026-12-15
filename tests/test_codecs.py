@@ -63,7 +63,12 @@ def test_quantized_codec_error_is_within_half_a_step(
     pose_bytes: bytes, predictor: str, shuffle: bool, zigzag: bool, image_step: float
 ) -> None:
     codec = QuantizedPoseCodec(
-        image_step=image_step, world_step=1e-4, predictor=predictor, shuffle=shuffle, zigzag=zigzag
+        image_step=image_step,
+        world_step=1e-4,
+        image_z_step=None,
+        predictor=predictor,
+        shuffle=shuffle,
+        zigzag=zigzag,
     )
     original = Pose.read(pose_bytes)
     errors = compare(original, codec.load(codec.encode(pose_bytes)))
@@ -110,7 +115,8 @@ def test_steps_follow_pose_format_units(pose_bytes: bytes) -> None:
 
 def test_quantized_codec_keeps_image_z_precision(pose_bytes: bytes) -> None:
     original = Pose.read(pose_bytes)
-    loaded = QuantizedPoseCodec(image_step=1.0).load(QuantizedPoseCodec(image_step=1.0).encode(pose_bytes))
+    codec = QuantizedPoseCodec(image_step=1.0, image_z_step=None)
+    loaded = codec.load(codec.encode(pose_bytes))
     z_err = np.abs(np.ma.getdata(original.body.data)[..., :5, 2] - np.ma.getdata(loaded.body.data)[..., :5, 2])
     valid = ~np.ma.getmaskarray(original.body.data)[..., :5, 0]
     assert z_err[valid].max() * 1920 <= 0.5 + 1e-3
@@ -126,3 +132,38 @@ def test_skeleton_tree_orders_parents_before_children(pose_bytes: bytes) -> None
         assert all(parent[i] in done for i in level)
         done.update(level.tolist())
     assert done == set(range(len(parent)))
+
+
+@pytest.mark.parametrize("z_step", [None, 1.0, 4.0])
+def test_image_z_step_bounds_z_error_only(pose_bytes: bytes, z_step: float | None) -> None:
+    codec = QuantizedPoseCodec(image_step=1 / 16, image_z_step=z_step)
+    original = Pose.read(pose_bytes)
+    loaded = codec.load(codec.encode(pose_bytes))
+    a = np.ma.getdata(original.body.data)[..., :5, :]
+    b = np.ma.getdata(loaded.body.data)[..., :5, :]
+    valid = ~np.ma.getmaskarray(original.body.data)[..., :5, 0]
+    xy_err = np.abs(a[..., :2] - b[..., :2])[valid].max()
+    z_err = np.abs(a[..., 2] - b[..., 2])[valid].max() * 1920
+    assert xy_err <= 1 / 32 + 1e-3
+    assert z_err <= (1 / 16 if z_step is None else z_step) / 2 + 1e-3
+
+
+def test_default_z_step_is_one_pixel_and_named() -> None:
+    assert QuantizedPoseCodec().image_z_step == 1.0
+    assert "-z1px" in QuantizedPoseCodec().name
+    assert "px-z" not in QuantizedPoseCodec(image_z_step=None).name
+    assert "px-z" not in QuantizedPoseCodec(image_step=1.0).name
+
+
+def test_drop_image_z_zeroes_image_z_and_keeps_the_rest(pose_bytes: bytes) -> None:
+    codec = QuantizedPoseCodec(drop_image_z=True)
+    original = Pose.read(pose_bytes)
+    loaded = codec.load(codec.encode(pose_bytes))
+    a = np.ma.getdata(original.body.data)
+    b = np.ma.getdata(loaded.body.data)
+    valid = ~np.ma.getmaskarray(original.body.data)[..., 0]
+    assert np.all(b[..., :5, 2] == 0)  # image z gone
+    assert np.abs(a[..., :5, :2] - b[..., :5, :2])[valid[..., :5]].max() <= 1 / 32 + 1e-3
+    world_z_err = np.abs(a[..., 5:, 2] - b[..., 5:, 2])[valid[..., 5:]].max()
+    assert world_z_err <= 1e-4 / 2 + 1e-6  # world z kept
+    assert "-noz" in codec.name

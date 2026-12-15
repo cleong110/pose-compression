@@ -182,10 +182,18 @@ def unit_scale(header: PoseHeader) -> tuple[npt.NDArray[np.float64], npt.NDArray
     return np.asarray(scales), np.asarray(world)
 
 
-def coordinate_steps(header: PoseHeader, image_step: float, world_step: float) -> npt.NDArray[np.float64]:
-    """Quantization step per (point, dim) in stored units: ``image_step`` px or ``world_step`` m."""
+def coordinate_steps(
+    header: PoseHeader, image_step: float, world_step: float, image_z_step: float | None = None
+) -> npt.NDArray[np.float64]:
+    """Quantization step per (point, dim) in stored units.
+
+    ``image_step`` px for image x and y, ``image_z_step`` px-equivalent for image z
+    (``image_step`` if None), ``world_step`` m for world components.
+    """
     scale, world = unit_scale(header)
-    physical = np.where(world[:, None], world_step, image_step)
+    physical = np.where(world[:, None], world_step, image_step) * np.ones(scale.shape)
+    if image_z_step is not None and scale.shape[1] > 2:
+        physical[~world, 2] = image_z_step
     return physical / scale
 
 
@@ -273,6 +281,13 @@ class QuantizedPoseCodec:
     * Coordinates are rounded to ``image_step`` (pixels) or ``world_step`` (metres,
       for ``*WORLD*`` components), per dimension; see :func:`unit_scale` for how
       pose-format's units map to pixels and metres. Max error is half a step.
+    * Image z gets its own step, ``image_z_step`` (in pixels after scaling z by the
+      image width; None means ``image_step``). MediaPipe's z is noisy
+      (sign-language-processing/sign-vq#3) and Holistic's body z is on a different
+      scale from face and hand z (google-ai-edge/mediapipe#3818); at 1/16 px it takes
+      about 28% of the output, so the default is 1 px. ``drop_image_z=True`` stores
+      no image z at all (it loads as 0): the most compact option, for uses that only
+      need x and y. World z is kept either way.
     * Masked points are encoded as a hold of the previous frame's value, so they
       cost almost nothing; the mask is restored from confidence (pose-format masks
       exactly the points whose confidence is 0).
@@ -289,6 +304,8 @@ class QuantizedPoseCodec:
 
     image_step: float = 1 / 16
     world_step: float = 1e-4
+    image_z_step: float | None = 1.0
+    drop_image_z: bool = False
     predictor: str = "delta"
     shuffle: bool = True
     zigzag: bool = True
@@ -299,9 +316,13 @@ class QuantizedPoseCodec:
     def __post_init__(self) -> None:
         if self.predictor not in _PREDICTORS:
             raise ValueError(f"predictor must be one of {_PREDICTORS}, got {self.predictor!r}")
-        if self.image_step <= 0 or self.world_step <= 0:
+        if self.image_step <= 0 or self.world_step <= 0 or (self.image_z_step is not None and self.image_z_step <= 0):
             raise ValueError("quantization steps must be positive")
         step = f"{self.image_step:g}px"
+        if self.drop_image_z:
+            step += "-noz"
+        elif self.image_z_step is not None and self.image_z_step != self.image_step:
+            step += f"-z{self.image_z_step:g}px"
         object.__setattr__(
             self,
             "name",
@@ -325,7 +346,10 @@ class QuantizedPoseCodec:
         for t in range(1, frames):
             held[t][mask[t]] = held[t - 1][mask[t]]
 
-        steps = coordinate_steps(pose.header, self.image_step, self.world_step)
+        steps = coordinate_steps(pose.header, self.image_step, self.world_step, self.image_z_step)
+        if self.drop_image_z and held.shape[-1] > 2:
+            _, world = unit_scale(pose.header)
+            held[:, :, ~world, 2] = 0  # stored as a constant 0, which costs next to nothing
         held /= steps.astype(np.float32)[None, None]
         np.round(held, out=held)
         if np.abs(held).max(initial=0) >= 2**31:
