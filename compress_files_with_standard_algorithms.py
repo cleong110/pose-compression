@@ -135,7 +135,8 @@ def compress_file(input_file: Path, output_file: Path, compression_level: int = 
             elif ext == ".zst":
                 with open(input_file, "rb") as f_in:
                     with open(output_file, "wb") as f_out:
-                        handler(f_in, f_out)
+                        level = 3 if compression_level is None else compression_level
+                        handler(f_in, f_out, level_or_option=level)
             else:
                 open_kwargs = {"mode": "wb"}
                 if compression_level is not None:
@@ -150,11 +151,7 @@ def compress_file(input_file: Path, output_file: Path, compression_level: int = 
     except IsADirectoryError as e:
         logging.exception(e)
     except OSError as e:
-        #logging.exception(e)
-        pass
-    except IOError as e:
         logging.exception(e)
-        # raise IOError(f"An error occurred while writing to '{output_file}': {e}")
     return False
 
 def compress_files_recursively_in_place(input_dir: Path, compression_type:str=".gz", compression_level: Optional[int] = None, remove_source: bool = False):
@@ -174,10 +171,10 @@ def compress_files_recursively_in_place(input_dir: Path, compression_type:str=".
             
             try:
                 # Compress the file using the specified compression level
-                compress_file(item, output_file, compression_level)
-                
-                # Remove the original file if the flag is set
-                if remove_source:
+                compressed = compress_file(item, output_file, compression_level)
+
+                # Remove the original only if compression succeeded
+                if remove_source and compressed:
                     item.unlink()
                     logging.debug(f"Original file '{item}' removed after compression.")
                     
@@ -332,8 +329,8 @@ def main():
     parser.add_argument(
         "--output_mode",
         choices=["alongside", "in_place", "output_dir", "benchmark"],
-        default="in_place",
-        help="Choose where compressed files are saved: 'alongside' originals, 'in_place' (replaces originals), or to a specified 'output_dir'.",
+        default="alongside",
+        help="Choose where compressed files are saved: 'alongside' originals (default), 'in_place' (replaces originals), or to a specified 'output_dir'.",
     )
     parser.add_argument(
         "--output_dir",
@@ -357,6 +354,8 @@ def main():
     
 
     args = parser.parse_args()
+    if args.output_mode != "benchmark" and args.compression_type is None:
+        parser.error("--compression_type is required unless --output_mode is 'benchmark'.")
 
     # Handle output mode logic
     if args.output_mode == "in_place":
@@ -374,7 +373,7 @@ def main():
         output_dir = Path.cwd() / "benchmarking"
         if args.output_dir:
             output_dir = args.output_dir
-        benchmark_compression_schemes(args.input_dir, output_dir)
+        benchmark_compression_schemes(args.input_dir, output_dir, compression_level=args.compression_level)
     elif args.output_mode == "output_dir":
         # Verify that output_dir is provided and is a directory
         if not args.output_dir:
