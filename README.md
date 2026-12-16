@@ -141,6 +141,33 @@ Medians across files:
 
 ![Velocity and skeleton residual of eleven joints over the same four seconds](docs/figures/joint_traces.png)
 
+### Dominant hand and two-handed symmetry
+
+[`scripts/dominant_hand.py`](scripts/dominant_hand.py) builds on the dominant-hand idea in
+[DEFI-COLaF/sign-similarity](https://github.com/DEFI-COLaF/sign-similarity) (the faster-moving wrist is dominant). Here
+a hand that is not detected counts as still, so the score is each wrist's path length per second of video, after a
+0.2 s moving average that keeps jitter from counting as motion. Each 2 s window is then labelled: one hand leads (it
+covers 65% or more of the two wrists' path), both move mirrored or parallel (velocity correlation over 0.5, with the
+right hand's x flipped for mirrored), both move otherwise, or still. Per-file values:
+[`results/osb-2026-12/dominant_hand.csv`](results/osb-2026-12/dominant_hand.csv).
+
+![Right hand's share of wrist motion per video, by language](docs/figures/dominant_hand_by_language.png)
+
+![Share of 2 s windows by kind of hand use, by language](docs/figures/hand_use_windows_by_language.png)
+
+* The right hand is dominant in 90% of videos (95% leaving out topic parts), but only mildly: the median video's
+  right wrist covers 57% of the two wrists' path.
+* Of the 25 left-dominant videos, 16 are topic parts, where a title card and little signing make the score noisy.
+  tza stands out with 7 of 15 videos left-dominant, including two intros at 30-33%; a left-handed signer is the
+  likely reason, worth checking against the video.
+* The rule that averages speed over detected frames only agrees with this one on 79% of videos. In all 53
+  disagreements it picks the hand that is detected less often (median 50% vs 74% of frames): a hand seen only
+  while it moves looks fast.
+* In passages, one hand leads in half of the windows (right 36%, left 14%), the hands mirror each other in 12% and
+  move in parallel in 5%. Topic parts are 31% still.
+* For compression: mirrored windows are too rare (about 9% overall) for a "predict one hand from the other"
+  predictor to pay off. That fits the near-zero left vs right correlation in "Which points move together".
+
 Reproduce:
 
 ```bash
@@ -152,6 +179,7 @@ python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
+python scripts/dominant_hand.py data/osb --out dominant_hand.csv --figures docs/figures
 ```
 
 ## Compression schemes to try:
