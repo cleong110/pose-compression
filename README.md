@@ -102,6 +102,39 @@ changes the poses. Not worth it as a default.
 
 ![Size saved by smoothing against frame rate](docs/figures/smoothing_vs_fps.png)
 
+### Which points move together
+
+[`scripts/joint_motion.py`](scripts/joint_motion.py) measures, for every pair of image points, the correlation of
+their frame-to-frame velocity (x and y separately, then averaged), over frames where both are detected. Per-file
+group summaries for all 254 files are in
+[`results/osb-2026-12/joint_motion.csv.gz`](results/osb-2026-12/joint_motion.csv.gz).
+
+![Correlation heatmaps of velocity and skeleton residuals, for face, arm and hand points of one clip](docs/figures/joint_correlation_heatmap.png)
+
+![Per-file mean correlation by point group, before and after the skeleton predictor](docs/figures/joint_correlation_groups.png)
+
+Medians across files:
+
+| points | velocity | skeleton residual |
+|:--|--:|--:|
+| face mesh, within | 0.87 | 0.05 |
+| palm (wrist, thumb CMC, four MCPs), within | 0.85-0.87 | -0.03 |
+| whole hand, within | 0.78-0.80 | 0.18-0.20 |
+| fingertips, within | 0.74-0.76 | 0.37-0.42 |
+| hand vs same-side elbow | 0.19-0.27 | -0.03 |
+| left hand vs right hand | 0.02 | 0.01 |
+| face vs either hand | 0.04-0.05 | 0.00 |
+
+* The two hands move independently, and so do face and hands; points within the face, a palm or a hand move
+  together. The skeleton predictor removes nearly all of the shared motion within the face and the palm.
+* What it leaves is in the fingers: fingertip residuals still correlate at about 0.4, because a finger curling or
+  spreading moves every joint after the knuckle together. Predicting a finger joint's residual from its
+  neighbours' (fingers as a group, not one chain at a time) is the obvious next step for the codec.
+* At 60 fps, motion within a hand correlates less (0.68-0.72 against 0.79-0.82 at 24-30 fps). Motion per frame is
+  smaller, so tracking jitter makes up more of it, which matches smoothing saving more at 60 fps.
+
+![Velocity and skeleton residual of eleven joints over the same four seconds](docs/figures/joint_traces.png)
+
 Reproduce:
 
 ```bash
@@ -111,6 +144,8 @@ python -m pose_compression.benchmark data/osb --out fast.csv --codecs fast
 python -m pose_compression.benchmark data/osb --files results/osb-2026-12/slow_subsample.txt --out slow.csv --codecs slow
 python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
+python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
+python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
 ```
 
 ## Compression schemes to try:
