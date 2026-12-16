@@ -141,6 +141,26 @@ Medians across files:
 
 ![Velocity and skeleton residual of eleven joints over the same four seconds](docs/figures/joint_traces.png)
 
+### Tracking quality: detection and wrist agreement
+
+[`scripts/tracking_quality.py`](scripts/tracking_quality.py) records, per video, how often MediaPipe detects the face
+and each hand, how often detection drops out, and how far the hand model's wrist is from the body pose's wrist
+(in shoulder widths). Per-file values:
+[`results/osb-2026-12/tracking_quality.csv`](results/osb-2026-12/tracking_quality.csv).
+
+![Detection rate and wrist disagreement by language](docs/figures/tracking_quality_by_language.png)
+
+![Detection strips for ten videos: worst face and hand detection, dialogue and topic parts, typical passages](docs/figures/detection_timelines.png)
+
+* Over all frames, the face is detected in 94%, the left hand in 71% and the right hand in 77%.
+* Hand detection flickers: about 50 dropouts per minute per hand, and 72% of them last one or two frames. Short
+  gaps like these are what interpolation (as in DEFI-COLaF/sign-similarity) fills.
+* Dialogue parts detect hands in only 58-61% of frames, and the strips show long stretches with a face but no
+  hands, which fits a second, non-signing person being tracked. Topic parts are worse still (49-55%), with title
+  cards and no signer for part of the video.
+* The two detectors agree well on the wrists: median distance 0.05 shoulder widths, and over 0.5 shoulder widths
+  in under 0.3% of frames, except the right hand in nsi (1.7%) and ugn (0.3%).
+
 Reproduce:
 
 ```bash
@@ -152,6 +172,7 @@ python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
+python scripts/tracking_quality.py data/osb --out tracking_quality.csv --figures docs/figures
 ```
 
 ## Compression schemes to try:
