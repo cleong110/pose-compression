@@ -141,6 +141,34 @@ Medians across files:
 
 ![Velocity and skeleton residual of eleven joints over the same four seconds](docs/figures/joint_traces.png)
 
+### Motion spectrum: signing vs jitter, 24-30 vs 60 fps
+
+[`scripts/motion_spectrum.py`](scripts/motion_spectrum.py) estimates the power spectrum of velocity (Welch, 2.56 s
+Hann segments, only over stretches where the points are detected) for five joint groups, in shoulder widths per
+second. Face mesh and fingertips are taken relative to the nose tip and the hand wrist, so they show motion within the
+face or hand. Per-file values (spectra on a 0.5 Hz grid, share of energy above 3, 6 and 10 Hz, and how far a low-pass
+filter at that cutoff would move a point):
+[`results/osb-2026-12/motion_spectrum.csv.gz`](results/osb-2026-12/motion_spectrum.csv.gz).
+
+![Velocity spectra per joint group, 24-30 fps vs 50-60 fps](docs/figures/motion_spectrum.png)
+
+![Share of velocity energy above 6 Hz per joint group](docs/figures/motion_share_above_cutoff.png)
+
+* Signing motion sits below about 4-5 Hz in every group. Above that the spectrum is a flat or rising floor: noise
+  (white noise in position rises with frequency once differenced) plus glitches such as wrist spikes.
+* At 24-30 fps the floor is higher than at 50-60 fps, as expected if both have about the same jitter per frame, which a
+  higher frame rate spreads over a wider band.
+* Above 6 Hz sits 18-21% of wrist velocity energy at 24-30 fps and 33-43% at 50-60 fps; for motion within the face it
+  is 51% and 69%, and for fingertips relative to the wrist 47% and 72%. Above 10 Hz at 50-60 fps: 62% for both.
+* A low-pass filter at 10 Hz would move the median 50-60 fps video's points by about 0.7 px (face mesh), 0.7 px (nose
+  tip), 4 px (wrists) and 6.5 px (fingertips), RMS. The wrist and fingertip figures include glitches and fast
+  fingerspelling, so check them against the video before filtering.
+* So at 60 fps most frame-to-frame change inside the face and hand is noise, yet the savgol smoothing test saved only
+  7-9% there: removing most of the energy of a residual saves well under one bit per value, because bits scale with
+  the log of its spread.
+* Caveat: the 50-60 fps videos come from four subsets (ins, nsp, sqs, part of mis), so frame rate is confounded with
+  recording setup.
+
 Reproduce:
 
 ```bash
@@ -152,6 +180,7 @@ python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
+python scripts/motion_spectrum.py data/osb --out motion_spectrum.csv --figures docs/figures
 ```
 
 ## Compression schemes to try:
