@@ -352,13 +352,17 @@ class QuantizedPoseCodec:
     def encode(self, pose_bytes: bytes) -> bytes:
         return self.encode_pose(Pose.read(pose_bytes))
 
-    def encode_pose(self, pose: Pose) -> bytes:
+    def residuals(self, pose: Pose) -> npt.NDArray[np.int32]:
+        """The integers this codec stores for the coordinates, (frames, people, points, dims).
+
+        Quantized coordinates after the predictor (and before zigzag, shuffling and zstd).
+        """
         body = pose.body
         # float32 keeps memory down on long videos; coordinates / step stay well inside
         # float32's exact-integer range for any sensible step.
         held = np.array(np.ma.getdata(body.data), dtype=np.float32)
         mask = np.ma.getmaskarray(body.data)[..., 0]
-        frames, people, points, _ = held.shape
+        frames = held.shape[0]
 
         # Hold masked points at their last valid value (0 before the first one).
         held[0][mask[0]] = 0
@@ -384,6 +388,14 @@ class QuantizedPoseCodec:
             parent, _ = skeleton_tree(pose.header)
             child = np.flatnonzero(parent >= 0)
             q[:, :, child] -= q[:, :, parent[child]]
+        return q
+
+    def encode_pose(self, pose: Pose) -> bytes:
+        body = pose.body
+        q = self.residuals(pose)
+        frames, people, _, _ = q.shape
+        mask = np.ma.getmaskarray(body.data)[..., 0]
+        steps = coordinate_steps(pose.header, self.image_step, self.world_step, self.image_z_step)
         # Point-major: each trajectory is contiguous.
         stream = np.ascontiguousarray(q.transpose(1, 2, 3, 0)).reshape(-1)
         if self.zigzag:

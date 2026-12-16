@@ -141,6 +141,29 @@ Medians across files:
 
 ![Velocity and skeleton residual of eleven joints over the same four seconds](docs/figures/joint_traces.png)
 
+### Where the bytes go
+
+[`scripts/point_costs.py`](scripts/point_costs.py) estimates what each point costs under the default codec
+(1/16 px, z 1 px, skeleton predictor): the order-0 entropy of the integers stored for each point and dimension.
+Summed, the estimate comes to 89% of the real compressed size (the rest is confidence and zstd's own overhead), so
+it is a fair guide to shares. Per-point means are in
+[`results/osb-2026-12/point_costs_summary.csv`](results/osb-2026-12/point_costs_summary.csv).
+
+![Share of the bits by component and dimension, and per point](docs/figures/bits_by_component.png)
+
+![One frame with every point coloured by its bits per frame, with the face and right hand enlarged](docs/figures/bits_per_point_map.png)
+
+* **The face mesh takes 70% of the bits.** Each face point is cheap (about 10 bits per frame against 16 for a hand
+  point), but there are 468-478 of them. Hands, the part that matters most for signing, take 10%.
+* **The lower body costs 6.5%** (hips, knees, ankles, heels and feet, image and world landmarks), for points that
+  are mostly out of frame in OSB videos and estimated anyway.
+* x and y take 41% and 40%, z 18% (image z at 1 px, world z at 0.1 mm).
+* Within a hand the wrist is the most expensive point (26 bits per frame): it carries the hand's motion relative
+  to the body-pose wrist, which a second detector tracks.
+
+So the biggest remaining lever is the face: fewer face points (pose-format's `reduce_holistic` keeps the contours),
+or predicting the mesh from a few anchor points. See #7.
+
 Reproduce:
 
 ```bash
@@ -152,6 +175,8 @@ python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
+python scripts/point_costs.py data/osb --out point_costs.csv.gz --summary point_costs_summary.csv \
+    --frame-pose "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose" --figures docs/figures
 ```
 
 ## Compression schemes to try:
