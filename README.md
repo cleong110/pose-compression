@@ -154,6 +154,13 @@ filter at that cutoff would move a point):
 
 ![Share of velocity energy above 6 Hz per joint group](docs/figures/motion_share_above_cutoff.png)
 
+![Four seconds of a fingertip track at 60 fps, raw and low-passed at 10 Hz](docs/figures/motion_lowpass_example.png)
+
+What a 10 Hz low-pass does to one fingertip (a typical stretch of a 60 fps sqs video): while the hand holds a shape
+it removes only the 1-2 px fuzz. Around 3.35 s it does two things at once: it removes a one-frame spike (likely a
+tracking glitch), and it also cuts about 25 px off the peak of a real fast movement. A filter for compression would
+need to keep fast transitions, for example by filtering only where the hand is slow.
+
 * Signing motion sits below about 4-5 Hz in every group. Above that the spectrum is a flat or rising floor: noise
   (white noise in position rises with frequency once differenced) plus glitches such as wrist spikes.
 * At 24-30 fps the floor is higher than at 50-60 fps, as expected if both have about the same jitter per frame, which a
@@ -180,7 +187,7 @@ python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
-python scripts/motion_spectrum.py data/osb --out motion_spectrum.csv --figures docs/figures
+python scripts/motion_spectrum.py data/osb --out motion_spectrum.csv --figures docs/figures --example "data/osb/sqs/sqs_chronological_bible_translation_in_sri_lankan_sign_language_cbt-003-sqs-3-bible_man and woman disobey god.pose-mediapipe.pose"
 ```
 
 ## Compression schemes to try:

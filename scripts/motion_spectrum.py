@@ -248,6 +248,60 @@ def fig_share(df: pd.DataFrame, out: Path, cutoff: float = 6.0) -> None:
     plt.close(fig)
 
 
+def lowpass(x: FloatArray, fps: float, cutoff: float, taps_s: float = 0.4) -> FloatArray:
+    """Zero-phase low-pass along axis 0: a Hamming-windowed sinc FIR, edges padded by reflection."""
+    half = round(taps_s * fps / 2)
+    t = np.arange(-half, half + 1) / fps
+    h = 2 * cutoff / fps * np.sinc(2 * cutoff * t) * np.hamming(len(t))
+    h /= h.sum()
+    padded = np.pad(x, [(half, half)] + [(0, 0)] * (x.ndim - 1), mode="reflect")
+    return np.apply_along_axis(lambda v: np.convolve(v, h, mode="valid"), 0, padded)
+
+
+def fig_trace_example(path: Path, out: Path, cutoff: float = 10.0, seconds: float = 4.0) -> None:
+    """A few seconds of one fingertip (relative to its wrist) at 60 fps, raw and low-passed at `cutoff`."""
+    pose = Pose.read(path.read_bytes())
+    t = Tracks(pose)
+    tip = (
+        t.point("RIGHT_HAND_LANDMARKS", "INDEX_FINGER_TIP") - t.point("RIGHT_HAND_LANDMARKS", "WRIST")
+    ) * t.shoulder_px
+    n = round(seconds * t.fps)
+    ok = np.isfinite(tip[:, 0])
+    run = np.convolve(ok, np.ones(n), "valid") == n  # windows fully detected
+    path_len = np.convolve(np.nan_to_num(np.linalg.norm(np.diff(tip, axis=0), axis=1)), np.ones(n), "valid")[: len(run)]
+    starts = np.flatnonzero(run[: len(path_len)])
+    # the window whose motion is closest to the median of fully detected windows: typical, not extreme
+    start = int(starts[np.argmin(np.abs(path_len[starts] - np.median(path_len[starts])))])
+    seg = tip[start : start + n]
+    smooth = lowpass(seg, t.fps, cutoff)
+    time = np.arange(n) / t.fps
+    fig, axes = plt.subplots(
+        3, 1, figsize=(9, 5.6), sharex=True, gridspec_kw={"height_ratios": [2, 2, 1.2], "hspace": 0.25}
+    )
+    for ax, d, label in zip(axes[:2], (0, 1), ("x", "y"), strict=True):
+        ax.plot(time, seg[:, d], color=MUTED, lw=1, marker="o", ms=2.2, label="raw (every frame)")
+        ax.plot(time, smooth[:, d], color=BLUE, lw=2, label=f"low-passed at {cutoff:g} Hz")
+        ax.set_ylabel(f"{label} (px)")
+        ax.grid(True, color=GRID, lw=0.6)
+        ax.set_axisbelow(True)
+    axes[0].legend(loc="lower left", bbox_to_anchor=(0, 1.0), ncols=2, fontsize=8)
+    diff = np.linalg.norm(seg - smooth, axis=1)
+    axes[2].fill_between(time, diff, color=ORANGE, alpha=0.35, lw=0)
+    axes[2].plot(time, diff, color=ORANGE, lw=1)
+    axes[2].set_ylabel("removed (px)")
+    axes[2].set_xlabel("time (s)")
+    axes[2].grid(True, color=GRID, lw=0.6)
+    rms = f"RMS {np.sqrt(np.mean(diff**2)):.1f} px"
+    axes[2].text(0.99, 0.92, rms, transform=axes[2].transAxes, ha="right", va="top", fontsize=8, color=INK2)
+    rel = path.relative_to(path.parents[1])
+    fig.suptitle(
+        f"Right index fingertip relative to the wrist, {seconds:g} s of a {t.fps:.0f} fps {rel.parts[0]} video",
+        x=0.125, y=1.0, ha="left", fontsize=11, fontweight="bold", color=INK,
+    )  # fmt: skip
+    fig.savefig(out / "motion_lowpass_example.png")
+    plt.close(fig)
+
+
 def run(root: Path, workers: int, fn: Callable[[str, str], list[dict[str, object]]] = file_rows) -> pd.DataFrame:
     paths = sorted(str(p) for p in root.rglob("*.pose"))
     rows: list[dict[str, object]] = []
@@ -268,6 +322,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument("root", type=Path, help="directory searched recursively for .pose files")
     ap.add_argument("--out", type=Path, required=True, help="CSV, one row per (file, group), with spectra")
     ap.add_argument("--figures", type=Path, help="write motion_spectrum.png and motion_share_above_cutoff.png here")
+    ap.add_argument("--example", type=Path, help="a 60 fps .pose file for motion_lowpass_example.png")
     ap.add_argument("--workers", type=int, default=os.cpu_count() or 1)
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -280,6 +335,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.figures.mkdir(parents=True, exist_ok=True)
         fig_spectrum(df, args.figures)
         fig_share(df, args.figures)
+        if args.example:
+            fig_trace_example(args.example, args.figures)
 
 
 if __name__ == "__main__":
