@@ -155,6 +155,13 @@ right hand's x flipped for mirrored), both move otherwise, or still. Per-file va
 
 ![Share of 2 s windows by kind of hand use, by language](docs/figures/hand_use_windows_by_language.png)
 
+![Wrist speed over 12 s and wrist positions for two tza intros, one left-dominant and one right-dominant](docs/figures/dominant_hand_examples.png)
+
+Two tza intros side by side. In cbs-055 the left hand does most of the moving and roams over the signing space up to
+shoulder height, while the right hand stays lower and to the side, which is the usual pattern of a left-handed signer.
+In cbs-106 the roles swap. The pose data can't tell a left-handed signer from a mirrored video, so cbs-055 is worth a
+quick look in the video itself.
+
 * The right hand is dominant in 90% of videos (95% leaving out topic parts), but only mildly: the median video's
   right wrist covers 57% of the two wrists' path.
 * Of the 25 left-dominant videos, 16 are topic parts, where a title card and little signing make the score noisy.
@@ -179,7 +186,7 @@ python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
-python scripts/dominant_hand.py data/osb --out dominant_hand.csv --figures docs/figures
+python scripts/dominant_hand.py data/osb --out dominant_hand.csv --figures docs/figures --examples data/osb/tza/*cbs-055*.pose data/osb/tza/*cbs-106*.pose
 ```
 
 ## Compression schemes to try:

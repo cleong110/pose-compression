@@ -219,6 +219,54 @@ def fig_windows(df: pd.DataFrame, out: Path) -> None:
     plt.close(fig)
 
 
+def fig_examples(paths: Sequence[Path], out: Path, seconds: float = 12.0) -> None:
+    """Per video: both wrists' speed over a stretch, and where each wrist spends the video."""
+    fig, axes = plt.subplots(len(paths), 2, figsize=(12, 2.9 * len(paths)),
+                             gridspec_kw={"width_ratios": [2.4, 1], "hspace": 0.6, "wspace": 0.1})  # fmt: skip
+    for row, path in zip(np.atleast_2d(axes), paths, strict=True):
+        pose = Pose.read(path.read_bytes())
+        left, right, fps = wrists(pose)
+        sl, sr = np.linalg.norm(left, axis=1), np.linalg.norm(right, axis=1)
+        share = np.nansum(sr) / (np.nansum(sl) + np.nansum(sr))
+        n = round(seconds * fps)
+        # the stretch with the most motion of both hands together, so there is something to see
+        act = np.convolve(np.nan_to_num(sl) + np.nan_to_num(sr), np.ones(n), "valid")
+        start = int(np.argmax(act)) if len(act) else 0
+        t = np.arange(start, start + min(n, len(sl))) / fps
+        ax = row[0]
+        for sp, color, label in ((sr, BLUE, "right hand"), (sl, ORANGE, "left hand")):
+            ax.plot(t, sp[start : start + len(t)], color=color, lw=1.4, label=label)
+        ax.set_ylabel("wrist speed\n(shoulder widths/s)")
+        ax.set_xlabel("time (s)")
+        ax.set_xlim(t[0], t[-1])
+        ax.set_ylim(bottom=0)
+        ax.grid(True, color=GRID, lw=0.6)
+        ax.set_axisbelow(True)
+        name = path.name.split("_language_")[-1].replace(".pose-mediapipe.pose", "")
+        ax.set_title(f"{path.parent.name} {name}: right hand {100 * share:.0f}% of wrist path", fontsize=9)
+        ax.legend(loc="upper right", ncols=2, fontsize=8)
+        # wrist positions over the whole video, relative to the shoulder midpoint, as the camera sees them
+        ls, rs = _point(pose, "POSE_LANDMARKS", "LEFT_SHOULDER"), _point(pose, "POSE_LANDMARKS", "RIGHT_SHOULDER")
+        mid = (ls + rs) / 2
+        sw = float(np.nanmedian(np.linalg.norm(ls - rs, axis=1)))
+        ax = row[1]
+        for comp, color in (("RIGHT_HAND_LANDMARKS", BLUE), ("LEFT_HAND_LANDMARKS", ORANGE)):
+            xy = (_point(pose, comp, "WRIST") - mid) / sw
+            ax.scatter(xy[::3, 0], xy[::3, 1], s=5, color=color, alpha=0.25, lw=0, rasterized=True)
+        ax.plot([-0.5, 0.5], [0, 0], color=INK, lw=2)
+        ax.text(0, -0.12, "shoulders", ha="center", va="bottom", fontsize=7, color=INK2)
+        ax.set_xlim(-1.6, 1.6)
+        ax.set_ylim(1.9, -0.9)
+        ax.set_aspect("equal")
+        ax.set_xticks([])
+        ax.set_yticks([])
+        for side in ("left", "bottom"):
+            ax.spines[side].set_visible(False)
+        ax.set_title("where each wrist is, whole video\n(camera view: signer's right hand on the left)", fontsize=9)
+    fig.savefig(out / "dominant_hand_examples.png")
+    plt.close(fig)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("root", type=Path, help="directory searched recursively for .pose files")
@@ -226,6 +274,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     ap.add_argument(
         "--figures", type=Path, help="write dominant_hand_by_language.png and hand_use_windows_by_language.png"
     )
+    ap.add_argument("--examples", type=Path, nargs="*", default=[], help=".pose files for dominant_hand_examples.png")
     ap.add_argument("--workers", type=int, default=min(4, os.cpu_count() or 1))
     args = ap.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(message)s")
@@ -244,6 +293,8 @@ def main(argv: Sequence[str] | None = None) -> None:
         args.figures.mkdir(parents=True, exist_ok=True)
         fig_dominance(df, args.figures)
         fig_windows(df, args.figures)
+        if args.examples:
+            fig_examples(args.examples, args.figures)
 
 
 if __name__ == "__main__":
