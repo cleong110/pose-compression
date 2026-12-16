@@ -141,6 +141,27 @@ Medians across files:
 
 ![Velocity and skeleton residual of eleven joints over the same four seconds](docs/figures/joint_traces.png)
 
+### Tracking glitches
+
+[`scripts/tracking_glitches.py`](scripts/tracking_glitches.py) counts, per video, one-frame spikes in the wrists
+(a point far off the straight path between its neighbouring detections), hands labelled with the wrong side, the
+same hand detected twice as left and right, and "parasite" hands seen in under 10% of frames (the rule
+DEFI-COLaF/sign-similarity uses to drop them). Distances are in shoulder widths. Per-file counts:
+[`results/osb-2026-12/tracking_glitches.csv`](results/osb-2026-12/tracking_glitches.csv).
+
+![Spikes per minute and hand mix-ups by language](docs/figures/tracking_glitches_by_language.png)
+
+![The clip with the most spikes: wrist x over time, spikes circled](docs/figures/tracking_glitches_example.png)
+
+* Body-pose wrists spike far more than the hand model's wrists: 5.4 against 1.2 per minute outside topic parts.
+* Topic parts (57 of the 254 files, 15 minutes) have 43 body-wrist spikes per minute. In the worst one, the
+  hand tracks stop at about 5 s and the body-pose wrists then jump around until the end.
+* The same hand detected twice as left and right: 1.4% of frames, in 232 of 254 files. A hand on the other side's
+  wrist: 0.25% of frames (1% in nsi). Parasite hands: 5 files.
+
+These are candidates for cleanup before compression or search (drop or interpolate the frame), not fixes: the
+thresholds are a first guess and need a look at the video for a few hits.
+
 Reproduce:
 
 ```bash
@@ -152,6 +173,7 @@ python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
+python scripts/tracking_glitches.py data/osb --out tracking_glitches.csv --figures docs/figures
 ```
 
 ## Compression schemes to try:
