@@ -284,6 +284,69 @@ def figure(result: dict, out: Path) -> None:
     plt.close(fig)
 
 
+def face_example(files: list[Path], out: Path, k: int = 40, frames: int = 300, workers: int = 2) -> None:
+    """One real face next to the same face rebuilt from k anchors, and the error per point.
+
+    The rebuild is fitted on the training half of `files` (same split as `run`) and the example frame is
+    the one closest to the median error in the first test file that has a fully detected face.
+    """
+    by_subset: dict[str, list[Path]] = {}
+    for f in files:
+        by_subset.setdefault(f.parent.name, []).append(f)
+    train_files = [f for fs in by_subset.values() for i, f in enumerate(sorted(fs)) if i % 2 == 0]
+    test_files = [f for fs in by_subset.values() for i, f in enumerate(sorted(fs)) if i % 2 == 1]
+    with ProcessPoolExecutor(workers) as pool:
+        parts = list(pool.map(extract, map(str, train_files), [frames] * len(train_files), range(len(train_files))))
+    tr = stack(parts, "face/pos")
+    anchors = farthest_points(tr.mean(axis=0), k)
+    rest = [i for i in range(FACE_N) if i not in anchors]
+    w = lstsq(tr[:, anchors].reshape(len(tr), -1), tr[:, rest].reshape(len(tr), -1))
+    for f in test_files:
+        te = extract(str(f), frames, 0)["face/pos"]
+        if len(te):
+            break
+    pred = apply(w, te[:, anchors].reshape(len(te), -1)).reshape(len(te), len(rest), 2)
+    err = np.linalg.norm(pred - te[:, rest], axis=2)
+    pick = int(np.argmin(np.abs(np.median(err, axis=1) - np.median(err))))
+    real = te[pick]
+    rebuilt = real.copy()
+    rebuilt[rest] = pred[pick]
+    e = np.zeros(FACE_N)
+    e[rest] = err[pick]
+
+    fig, axes = plt.subplots(1, 3, figsize=(13, 5), gridspec_kw={"wspace": 0.05})
+    for ax in axes:
+        ax.set_aspect("equal")
+        ax.invert_yaxis()
+        ax.axis("off")
+    ax = axes[0]
+    ax.scatter(*real.T, s=4, color=INK2, lw=0)
+    ax.scatter(*real[anchors].T, s=28, color=ORANGE, edgecolor="white", lw=0.6, zorder=3)
+    ax.set_title(f"Real face mesh: {FACE_N} points,\nthe {k} kept anchors in orange", loc="left")
+    ax = axes[1]
+    ax.scatter(*real.T, s=10, color=MUTED, lw=0, label="real")
+    ax.scatter(*rebuilt[rest].T, s=3, color=BLUE, lw=0, label=f"rebuilt from {k} anchors")
+    ax.legend(loc="lower center", bbox_to_anchor=(0.5, -0.08), ncols=2, markerscale=3)
+    ax.set_title("Rebuilt (blue) over real (grey)", loc="left")
+    ax = axes[2]
+    seq = mpl.colors.LinearSegmentedColormap.from_list("seq", ["#dbe9fa", BLUE, "#0f3d73"])
+    sc = ax.scatter(*real.T, s=9, c=e, cmap=seq, vmin=0, vmax=max(2.0, float(np.percentile(e, 99))), lw=0)
+    ax.scatter(*real[anchors].T, s=10, color="white", edgecolor=INK2, lw=0.5, zorder=3)
+    cb = fig.colorbar(sc, ax=ax, fraction=0.04, pad=0.02)
+    cb.set_label("error (px)", color=INK2)
+    cb.outline.set_visible(False)
+    worst = f"max {err[pick].max():.1f} px (anchors white)"
+    ax.set_title(f"Error per point: median {np.median(err[pick]):.2f} px,\n{worst}", loc="left")
+    name = f.name.split("_cb")[0].split("_kgh")[0][:3]
+    fig.suptitle(
+        f"One frame from a held-out {name} video: the face mesh is nearly a function of {k} of its points "
+        f"(face about {np.ptp(real[:, 0]):.0f} px wide)",
+        x=0.125, y=1.0, ha="left", fontsize=11, fontweight="bold", color=INK,
+    )  # fmt: skip
+    fig.savefig(out / "face_from_anchors_example.png")
+    plt.close(fig)
+
+
 def main(argv: Sequence[str] | None = None) -> None:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("pose_dir", type=Path)
@@ -293,6 +356,7 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--per-subset", type=int, default=6, help="files per language subset")
     parser.add_argument("--workers", type=int, default=max(1, (os.cpu_count() or 2) - 1))
     parser.add_argument("--pattern", default="*.pose")
+    parser.add_argument("--face-example", action="store_true", help="also draw face_from_anchors_example.png")
     args = parser.parse_args(argv)
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
@@ -307,6 +371,11 @@ def main(argv: Sequence[str] | None = None) -> None:
     if args.figures:
         args.figures.mkdir(parents=True, exist_ok=True)
         figure(result, args.figures)
+        if args.face_example:
+            files = []
+            for subset in sorted(p for p in args.pose_dir.iterdir() if p.is_dir()):
+                files += sorted(subset.glob(args.pattern))[: args.per_subset]
+            face_example(files, args.figures, workers=min(args.workers, 3))
 
 
 if __name__ == "__main__":

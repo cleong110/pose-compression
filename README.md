@@ -172,6 +172,12 @@ language), fitting on half and testing on the other half (split by file). Result
 
 ![Hand PCA, face rebuilt from anchors, hand points rebuilt from the rest](docs/figures/neighbour_prediction.png)
 
+![One held-out frame: real face mesh, the same face rebuilt from 40 anchors, and the error per point](docs/figures/face_from_anchors_example.png)
+
+In this typical frame (median error 0.9 px on a face about 290 px wide) the rebuilt mesh sits on the real one almost
+everywhere. The worst points are the mouth corners (up to 9 px), which move independently with mouthing, so a lossy
+face codec would want a few anchors more around the mouth.
+
 * **Hand synergies.** Four components cover 90% of a hand's frame-to-frame motion (mostly the whole hand moving).
   After the skeleton predictor, 12-13 of 42 are needed: what is left is spread over many small finger motions.
 * **Lossless: predict a hand point's residual from the hand's earlier points** (a linear map fitted on the
@@ -198,7 +204,7 @@ python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
 python scripts/point_costs.py data/osb --out point_costs.csv.gz --summary point_costs_summary.csv \
     --frame-pose "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose" --figures docs/figures
-python scripts/neighbour_prediction.py data/osb --out neighbour_prediction.json --figures docs/figures
+python scripts/neighbour_prediction.py data/osb --out neighbour_prediction.json --figures docs/figures --face-example
 ```
 
 ## Compression schemes to try:
