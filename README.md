@@ -141,6 +141,29 @@ Medians across files:
 
 ![Velocity and skeleton residual of eleven joints over the same four seconds](docs/figures/joint_traces.png)
 
+### Does a parent joint lead its child?
+
+[`scripts/lagged_correlation.py`](scripts/lagged_correlation.py) correlates each point's frame-to-frame change with
+its skeleton parent's change shifted by -3..3 frames, and tests whether the parent's previous frame, or the point's own
+previous residual, improves the skeleton predictor. Extra coefficients are least-squares fits per joint group on half
+the files; entropies are measured on the other half. Results:
+[`results/osb-2026-12/lagged_correlation.json`](results/osb-2026-12/lagged_correlation.json).
+
+![Child vs parent velocity correlation by lag](docs/figures/lagged_correlation.png)
+
+![Residual entropy for delta, skeleton and lag-aware predictors](docs/figures/lagged_predictor_bits.png)
+
+* Correlation peaks at lag 0 in every group and falls off the same way on both sides, so at 24-60 fps a parent does
+  not visibly lead its child: the arm moves as one within a frame.
+* Adding the parent's previous frame, the point's own previous residual, or both changes residual entropy by
+  -0.1% to +0.3%. The skeleton predictor already takes what there is; the next gains will have to come from elsewhere
+  (dropping points, #7, or coarser steps).
+* The fitted weight on the point's own previous residual is about -0.2 for the face and hand wrists. That negative
+  lag-1 correlation is the mark of jitter (a point that jumps out comes back next frame), but at 1/16 px it is too weak
+  to save bits.
+* For the face mesh and body pose the correlation is slightly higher at lag ±2 than at ±1. Repeated or blended frames
+  from frame-rate conversion would do that; not checked.
+
 Reproduce:
 
 ```bash
@@ -152,6 +175,7 @@ python -m pose_compression.report fast.csv slow.csv --out report.md
 python scripts/make_figures.py results/osb-2026-12 "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose"
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
+python scripts/lagged_correlation.py data/osb --out lagged_correlation.json --figures docs/figures
 ```
 
 ## Compression schemes to try:
