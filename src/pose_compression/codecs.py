@@ -226,6 +226,11 @@ def _byte_unshuffle(b: bytes, dtype: npt.DTypeLike, count: int) -> npt.NDArray:
 _MAGIC = b"PQZ2"
 _PREAMBLE = struct.Struct("<4sfIHIddBB")
 _PREDICTORS = ("none", "delta", "parent")
+_CHUNK = 4096  # frames quantized at a time
+# Coordinates are float32 (24-bit significand). A quantized value of 2**23 or more means the step is
+# finer than the data's own resolution, so the half-step error bound could not hold; refusing it also
+# keeps frame deltas and parent residuals (at most 4x larger) far inside int32.
+_MAX_QUANTUM = 2**23
 
 # Where each MediaPipe Holistic sub-skeleton hangs off the body pose: (component, point) of the parent
 # of its point 0. Components not listed (and unknown formats) start a tree of their own.
@@ -292,7 +297,9 @@ class QuantizedPoseCodec:
 
     * Coordinates are rounded to ``image_step`` (pixels) or ``world_step`` (metres,
       for ``*WORLD*`` components), per dimension; see :func:`unit_scale` for how
-      pose-format's units map to pixels and metres. Max error is half a step.
+      pose-format's units map to pixels and metres. Max error is half a step (plus
+      float32 rounding of the loaded values). A step finer than the coordinates' own
+      float32 resolution raises OverflowError.
     * Image z gets its own step, ``image_z_step`` (in pixels after scaling z by the
       image width; None means ``image_step``). MediaPipe's z is noisy
       (sign-language-processing/sign-vq#3) and Holistic's body z is on a different
@@ -362,11 +369,14 @@ class QuantizedPoseCodec:
         if self.drop_image_z and held.shape[-1] > 2:
             _, world = unit_scale(pose.header)
             held[:, :, ~world, 2] = 0  # stored as a constant 0, which costs next to nothing
-        held /= steps.astype(np.float32)[None, None]
-        np.round(held, out=held)
-        if np.abs(held).max(initial=0) >= 2**31:
-            raise OverflowError("quantized coordinates do not fit in int32; use a larger step")
-        q = held.astype(np.int32)
+        q = np.empty(held.shape, dtype=np.int32)
+        for start in range(0, frames, _CHUNK):  # float64 division, in chunks to bound memory
+            chunk = np.round(held[start : start + _CHUNK] / steps[None, None])
+            if np.abs(chunk).max(initial=0) >= _MAX_QUANTUM:
+                raise OverflowError(
+                    "quantization step is finer than the float32 resolution of the coordinates; use a larger step"
+                )
+            q[start : start + _CHUNK] = chunk
         del held
         if self.predictor in ("delta", "parent"):
             q = np.diff(q, axis=0, prepend=np.zeros_like(q[:1]))

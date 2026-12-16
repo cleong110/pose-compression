@@ -269,7 +269,8 @@ def benchmark_compression_schemes(input_dir: Path, output_dir: Path, compression
         
 
         # Calculate total compressed size
-        compressed_size = sum(f.stat().st_size for f in subdir.rglob("*") if f.is_file())
+        # Only this format's files: a "decompressed" folder from an earlier run must not count.
+        compressed_size = sum(f.stat().st_size for f in subdir.rglob(f"*{ext}") if f.is_file())
         original_size = sum(f.stat().st_size for f in input_dir_files)
         compression_ratio = original_size / compressed_size if compressed_size > 0 else float("inf")
 

@@ -224,6 +224,8 @@ def main(argv: Sequence[str] | None = None) -> None:
     parser.add_argument("--files", type=Path, help="text file listing pose files (relative to pose_dir) to use")
     parser.add_argument("--limit", type=int, help="only the first N files (for a quick run)")
     args = parser.parse_args(argv)
+    if args.repeats < 1:
+        parser.error("--repeats must be at least 1")
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(message)s")
 
     if args.files:

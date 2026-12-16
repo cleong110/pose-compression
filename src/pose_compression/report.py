@@ -36,7 +36,7 @@ def codec_summary(df: pd.DataFrame) -> pd.DataFrame:
             "all round-trips ok": g.roundtrip_ok.all() & g.mask_equal.all(),
         }
     )
-    return out.sort_values("ratio (total)")
+    return out.dropna(axis="columns", how="all").sort_values("ratio (total)")
 
 
 def subset_ratios(df: pd.DataFrame, codecs: Sequence[str]) -> pd.DataFrame:

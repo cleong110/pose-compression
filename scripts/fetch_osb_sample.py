@@ -60,6 +60,8 @@ class HttpFile(io.RawIOBase):
             return 0
         response = self.session.get(self.url, headers={"Range": f"bytes={self.pos}-{self.pos + n - 1}"}, timeout=300)
         response.raise_for_status()
+        if response.status_code != 206:  # a server that ignores Range sends the whole file
+            raise OSError(f"range request not honoured ({response.status_code}) for {self.url}")
         data = response.content
         buffer[: len(data)] = data
         self.pos += len(data)

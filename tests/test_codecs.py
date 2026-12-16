@@ -183,3 +183,35 @@ def test_drop_image_z_zeroes_image_z_and_keeps_the_rest(pose_bytes: bytes) -> No
     world_z_err = np.abs(a[..., 5:, 2] - b[..., 5:, 2])[valid[..., 5:]].max()
     assert world_z_err <= 1e-4 / 2 + 1e-6  # world z kept
     assert "-noz" in codec.name
+
+
+def _swinging_pose(amplitude: float) -> bytes:
+    """Two points whose x jumps between +amplitude and -amplitude px every frame."""
+    component = PoseHeaderComponent(
+        name="POSE_LANDMARKS", points=["a", "b"], limbs=[(0, 1)], colors=[(255, 0, 0)], point_format="XYZC"
+    )
+    header = PoseHeader(version=0.2, dimensions=PoseHeaderDimensions(1920, 1080, 1), components=[component])
+    data = np.zeros((6, 1, 2, 3), dtype=np.float32)
+    data[:, 0, :, 0] = (amplitude * np.array([1, -1, 1, -1, 1, -1]))[:, None]
+    data[:, 0, 1, 1] = 0.3
+    buffer = io.BytesIO()
+    Pose(header, NumPyPoseBody(fps=25, data=data, confidence=np.ones((6, 1, 2), np.float32))).write(buffer)
+    return buffer.getvalue()
+
+
+@pytest.mark.parametrize("predictor", ["delta", "parent"])
+def test_step_finer_than_float32_resolution_is_refused(predictor: str) -> None:
+    # 1500 px at 1e-6 px per step would overflow int32 frame deltas; 1e-4 px is below float32's
+    # resolution at 1500 px. Either way the codec must refuse rather than return wrong coordinates.
+    for step in (1e-6, 1e-4):
+        with pytest.raises(OverflowError):
+            QuantizedPoseCodec(image_step=step, predictor=predictor).encode(_swinging_pose(1500))
+
+
+@pytest.mark.parametrize("predictor", ["delta", "parent"])
+def test_large_swings_round_trip_at_a_fine_step(predictor: str) -> None:
+    raw = _swinging_pose(1500)
+    codec = QuantizedPoseCodec(image_step=1 / 1024, predictor=predictor)
+    loaded = codec.load(codec.encode(raw))
+    err = np.abs(np.ma.getdata(loaded.body.data) - np.ma.getdata(Pose.read(raw).body.data))[..., :2]
+    assert err.max() <= 1 / 2048 + 1e-6
