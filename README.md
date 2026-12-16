@@ -111,6 +111,12 @@ group summaries for all 254 files are in
 
 ![Correlation heatmaps of velocity and skeleton residuals, for face, arm and hand points of one clip](docs/figures/joint_correlation_heatmap.png)
 
+The same velocity heatmap with its blocks explained, then close-ups of the face, the arm chain and the right hand:
+
+![Velocity correlation heatmap with numbered callouts on its blocks](docs/figures/joint_correlation_annotated.png)
+
+![Detail panels: face points by group, shoulder-elbow-wrist, and the right hand by finger](docs/figures/joint_correlation_details.png)
+
 ![Per-file mean correlation by point group, before and after the skeleton predictor](docs/figures/joint_correlation_groups.png)
 
 Medians across files:
