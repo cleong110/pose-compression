@@ -164,6 +164,33 @@ it is a fair guide to shares. Per-point means are in
 So the biggest remaining lever is the face: fewer face points (pose-format's `reduce_holistic` keeps the contours),
 or predicting the mesh from a few anchor points. See #7.
 
+### Predicting points from their neighbours
+
+[`scripts/neighbour_prediction.py`](scripts/neighbour_prediction.py) runs three experiments on 102 files (6 per
+language), fitting on half and testing on the other half (split by file). Results:
+[`results/osb-2026-12/neighbour_prediction.json`](results/osb-2026-12/neighbour_prediction.json).
+
+![Hand PCA, face rebuilt from anchors, hand points rebuilt from the rest](docs/figures/neighbour_prediction.png)
+
+![One held-out frame: real face mesh, the same face rebuilt from 40 anchors, and the error per point](docs/figures/face_from_anchors_example.png)
+
+In this typical frame (median error 0.9 px on a face about 290 px wide) the rebuilt mesh sits on the real one almost
+everywhere. The worst points are the mouth corners (up to 9 px), which move independently with mouthing, so a lossy
+face codec would want a few anchors more around the mouth.
+
+* **Hand synergies.** Four components cover 90% of a hand's frame-to-frame motion (mostly the whole hand moving).
+  After the skeleton predictor, 12-13 of 42 are needed: what is left is spread over many small finger motions.
+* **Lossless: predict a hand point's residual from the hand's earlier points** (a linear map fitted on the
+  training files, which the decoder can repeat). Saves 12% of the hand bits, about 1% of the file: the pinky
+  knuckle gains most (18 to 10 bits per frame, from its neighbours' knuckles). Not worth the complexity alone.
+* **Lossy: rebuild the face mesh from K anchor points** (a linear map on positions relative to the nose tip). With
+  40 anchors the other 428 points come back within 0.6 px (median) and 2.4 px (95th percentile); with 160, 0.35
+  and 1.2 px. Since the face is 70% of the coordinate bits, storing 40 of 468 face points would cut those bits by about
+  60% (an estimate from the entropy shares, not a measured file size), at that error. A lossless version would store the anchors plus the (small) rebuild error.
+* **Lossy: drop one hand point and rebuild it from the rest of the hand.** The middle finger joints (I3, M3, R3, P3,
+  M1, R1) come back within about 1.1-1.3 px median; fingertips and the thumb do not (2.4-5.8 px median, 8-16 px at
+  the 95th percentile). Dropping points from the hands would save little and cost accuracy where signing needs it.
+
 Reproduce:
 
 ```bash
@@ -177,6 +204,7 @@ python scripts/joint_motion.py clip "data/osb/eso/eso_the_bible_in_estonian_sign
 python scripts/joint_motion.py corpus data/osb --out joint_motion.csv --figures docs/figures
 python scripts/point_costs.py data/osb --out point_costs.csv.gz --summary point_costs_summary.csv \
     --frame-pose "data/osb/eso/eso_the_bible_in_estonian_sign_language_mrk_14_3-9.pose-mediapipe.pose" --figures docs/figures
+python scripts/neighbour_prediction.py data/osb --out neighbour_prediction.json --figures docs/figures --face-example
 ```
 
 ## Compression schemes to try:
